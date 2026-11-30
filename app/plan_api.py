@@ -19,6 +19,11 @@ from app.routing_engine import check_result, compare_manual, normalize, optimize
 
 router=APIRouter(prefix='/api/planning')
 
+PLANNING_BUDGET_OPTIONS = ((1000, '基础规划'), (2000, '进阶规划'), (3000, '复杂规划'))
+DEFAULT_PLANNING_BUDGET_SECONDS = PLANNING_BUDGET_OPTIONS[0][0]
+DEFAULT_MANUAL_BUDGET_SECONDS = 300
+MAX_PLANNING_BUDGET_SECONDS = 24000
+
 
 class Payload(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
@@ -43,7 +48,10 @@ class NewJob(Payload):
     kind: Literal['OPTIMIZE','MANUAL']='OPTIMIZE'
     draft: Draft | None=None
     parent_id: str | None=Field(default=None,max_length=36)
-    budget_seconds: int=Field(default=300,ge=1,le=24000)
+    budget_seconds: int=Field(
+        default_factory=lambda data: DEFAULT_PLANNING_BUDGET_SECONDS if data['kind']=='OPTIMIZE' else DEFAULT_MANUAL_BUDGET_SECONDS,
+        ge=1,le=MAX_PLANNING_BUDGET_SECONDS,
+    )
     wall_budget_seconds: float | None=Field(default=None,ge=1,le=28800,allow_inf_nan=False)
     call_limit: int | None=Field(default=None,ge=0)
     seed: int=Field(default=0,ge=0,le=2147483647)
@@ -76,8 +84,11 @@ def capabilities(request:Request,identity:Identity=Depends(authenticated)):
     return {'truck_key_configured':bool(s.amap_web_service_key),'live_calls_enabled':s.road_calls_enabled,
             'road_source':s.planning_road_source,'route_mode':s.planning_route_mode,
             'max_calls':None,'total_call_policy':'PRODUCTION_UNLIMITED',
-            'max_budget_seconds':24000,'default_budget_seconds':300,
-            'default_wall_budget_seconds':planning_wall_budget_seconds(300),
+            'max_budget_seconds':MAX_PLANNING_BUDGET_SECONDS,
+            'default_budget_seconds':DEFAULT_PLANNING_BUDGET_SECONDS,
+            'default_wall_budget_seconds':planning_wall_budget_seconds(DEFAULT_PLANNING_BUDGET_SECONDS),
+            'planning_budget_options':[{'budget_seconds':seconds,'label':label}
+                                       for seconds,label in PLANNING_BUDGET_OPTIONS],
             'wall_wait_policy':default_wall_wait_policy(),
             'automatic_workflow':'DEEP_PORTFOLIO','automatic_road_verification':True,
             'qps':s.amap_web_qps,'live_time_verified':False,

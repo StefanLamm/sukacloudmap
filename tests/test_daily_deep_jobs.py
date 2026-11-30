@@ -38,16 +38,33 @@ def install_workflow(monkeypatch, *, block=False, invalid=False):
     return entered,release,seen
 
 
-def test_new_jobs_default_to_deep_workflow_and_five_minute_budget(basis,monkeypatch):
+@pytest.mark.parametrize('submitted,compute_budget,wall_budget', [
+    (None, 1000, 2800), (1000, 1000, 2800), (2000, 2000, 3800), (3000, 3000, 4800),
+])
+def test_deep_job_sends_default_or_selected_budget_to_worker(basis,monkeypatch,submitted,compute_budget,wall_budget):
     _,_,seen=install_workflow(monkeypatch)
     c,*_=basis;caps=c.get('/api/planning/capabilities').json()
     assert caps['automatic_workflow']=='DEEP_PORTFOLIO' and caps['automatic_road_verification']
-    assert caps['default_budget_seconds']==300
-    job=waited(c,new_job(c,frozen(basis)))
-    assert job['status']=='COMPLETED' and seen[0]['budget']==300
-    assert 0 < seen[0]['wall_budget_seconds'] <= 900
+    options={} if submitted is None else {'budget_seconds':submitted}
+    job=waited(c,new_job(c,frozen(basis),**options))
+    assert job['status']=='COMPLETED' and seen[0]['budget']==compute_budget
+    assert job['budget_seconds']==compute_budget and job['wall_budget_seconds']==wall_budget
+    assert 0 < seen[0]['wall_budget_seconds'] <= wall_budget
     assert job['summary']['algorithm']['mode']=='DAILY_DEEP_PORTFOLIO'
     assert job['progress']['stage']=='COMPLETE'
+
+
+def test_continue_deep_job_uses_new_selected_compute_budget(basis,monkeypatch):
+    _,_,seen=install_workflow(monkeypatch)
+    client,*_=basis
+    snapshot=frozen(basis)
+    first=waited(client,new_job(client,snapshot,budget_seconds=300))
+    assert first['status']=='COMPLETED' and seen[0]['budget']==300
+    saved=plan(client,first['plan_id'])
+    continued=waited(client,new_job(client,snapshot,saved['version'],parent_id=first['plan_id'],budget_seconds=3000))
+    assert continued['status']=='COMPLETED' and seen[1]['budget']==3000
+    assert continued['budget_seconds']==3000 and continued['wall_budget_seconds']==4800
+    assert seen[1]['incumbent']==saved['result']
 
 
 def test_progress_is_durable_small_and_does_not_hold_business_writer(basis,app,monkeypatch):

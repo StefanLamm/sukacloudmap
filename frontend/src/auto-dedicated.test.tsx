@@ -22,6 +22,7 @@ beforeEach(()=>{call.mockReset();call.mockImplementation(async(path:string,metho
 async function edit(){render(<PlanPanel day={day} demand={null} notify={()=>{}}/>);await screen.findByRole('heading',{name:'方案 V1'});fireEvent.click(screen.getByRole('button',{name:'人工调整'}));}
 it('自动专车与明确车辆可并存，翻页保留选择且默认10条',async()=>{
  await edit();expect(screen.queryByLabelText('配送安排 T11')).toBeNull();
+ fireEvent.click(screen.getByRole('radio',{name:/复杂规划.*3000/}));
  fireEvent.change(screen.getByLabelText('配送安排 T01'),{target:{value:'dedicated_auto'}});
  fireEvent.change(screen.getByLabelText('配送安排 T02'),{target:{value:'V'}});
  expect(screen.getByRole('button',{name:'上移 T01'}).hasAttribute('disabled')).toBe(true);
@@ -32,10 +33,10 @@ it('自动专车与明确车辆可并存，翻页保留选择且默认10条',asy
  const sent=call.mock.calls.find(c=>c[0]==='/planning/jobs'&&c[1]==='POST')![2];
  expect(sent.draft.auto_dedicated_ids).toEqual(['S1','S11']);
  expect(sent.draft.routes).toEqual([{vehicle_id:'V',task_ids:['S2']}]);
- expect(sent.draft.common_ids).not.toContain('S1');expect(sent.optimize_routes).toBe(false);
+ expect(sent.draft.common_ids).not.toContain('S1');expect(sent.optimize_routes).toBe(false);expect(sent.budget_seconds).toBe(300);
 });
 it('优化时限支持24000秒，核算请求带上时限和自动分车选择',async()=>{
- await edit();const limit=screen.getByLabelText('优化时限') as HTMLInputElement;
+ await edit();const limit=screen.getByLabelText('人工核算时限（秒）') as HTMLInputElement;
  expect(limit.max).toBe('24000');fireEvent.change(limit,{target:{value:'24000'}});expect(limit.value).toBe('24000');
  fireEvent.change(screen.getByLabelText('配送安排 T01'),{target:{value:'dedicated_auto'}});
  fireEvent.change(screen.getByLabelText('是否优化线路'),{target:{value:'yes'}});

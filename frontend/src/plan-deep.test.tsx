@@ -1,5 +1,5 @@
 import React from 'react';
-import {act,fireEvent,render,screen,waitFor} from '@testing-library/react';
+import {act,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {beforeEach,expect,it,vi} from 'vitest';
 import {PlanPanel} from './plan-panel';
 import type {DayData} from './demand-panel';
@@ -9,7 +9,12 @@ vi.mock('./api',()=>({api:mock.api}));
 vi.mock('./location-map',()=>({LocationMap:()=>null}));
 const day='2026-11-13';
 const demand={input_fingerprint:'F',latest_snapshot:{id:'S',version:1,input_changed:false}} as DayData;
-const cap={road_source:'LIVE',route_mode:'DRIVING',live_calls_enabled:true,truck_key_configured:true,max_calls:null,qps:3,automatic_workflow:'DEEP_PORTFOLIO',default_budget_seconds:300,automatic_road_verification:true,wall_wait_policy:{extra_compute_multiplier:2,extra_min_seconds:120,extra_max_seconds:1800,includes_queue:true,includes_road_wait:true}};
+const tiers=[
+ {budget_seconds:1000,label:'基础规划',wall:2800},
+ {budget_seconds:2000,label:'进阶规划',wall:3800},
+ {budget_seconds:3000,label:'复杂规划',wall:4800},
+];
+const cap={road_source:'LIVE',route_mode:'DRIVING',live_calls_enabled:true,truck_key_configured:true,max_calls:null,qps:3,automatic_workflow:'DEEP_PORTFOLIO',default_budget_seconds:1000,planning_budget_options:tiers.map(({budget_seconds,label})=>({budget_seconds,label})),automatic_road_verification:true,wall_wait_policy:{extra_compute_multiplier:2,extra_min_seconds:120,extra_max_seconds:1800,includes_queue:true,includes_road_wait:true}};
 const result={routes:[],common:[{task_id:'A',pieces:10,fee:'70.00',reason:'共配'}],unassigned:[],total_fee:'70.00',fees_complete:true,confirmable:false,road_source:'COMMON_ONLY',check:{valid:true,task_count:1,total_pieces:10,used_vehicles:0,dedicated_fee:'0.00',common_fee:'70.00',issues:[]},algorithm:{mode:'DAILY_DEEP_PORTFOLIO',stop_reason:'DEEP_COMPLETED',optimality_proven:false,final_validation:{mode:'COMMON_ONLY_VALIDATED',fresh:false,selected_segments:0}}};
 const plan={id:'P',snapshot_id:'S',snapshot_version:1,version:1,status:'DRAFT',input_changed:false,input_fingerprint:'F',created_at:day+'T08:00:00+08:00',created_by:'测试',total_fee:'70.00',valid:true,road_source:'COMMON_ONLY',input:{delivery_date:day,warehouses:[],vehicles:[],tasks:[{id:'A',code:'A',name:'甲店',pieces:10,warehouse_id:'W',common_unit_price:'7'}]},result};
 beforeEach(()=>{
@@ -21,23 +26,63 @@ beforeEach(()=>{
  });
 });
 
-it('新分组默认300秒自动深度规划，不再提供跳过自动道路复核的选项',async()=>{
+it.each(tiers)('新分组选择 $label 后按 $budget_seconds 秒开始深度规划',async({label,budget_seconds,wall})=>{
  const initial=mock.api.getMockImplementation()!;
- mock.api.mockImplementation(async(path:string,method='GET',body?:unknown)=>path==='/planning/jobs'&&method==='POST'?{id:'J',kind:'OPTIMIZE',status:'COMPLETED',cancel_requested:false,plan_id:null}:initial(path,method,body));
+ mock.api.mockImplementation(async(path:string,method='GET',body?:unknown)=>path==='/planning/jobs'&&method==='POST'?
+  {id:'J',kind:'OPTIMIZE',status:'QUEUED',budget_seconds,wall_budget_seconds:wall+15,cancel_requested:false,plan_id:null}:initial(path,method,body));
  render(<PlanPanel day={day} groupId="G" demand={demand} notify={()=>{}}/>);
  await screen.findByText(/搜索、核算和复核均使用本轮高德回执/);
- expect((screen.getByLabelText('优化时限') as HTMLInputElement).value).toBe('300');
- expect(screen.getByText(/优化计算上限 300 秒；总等待上限 900 秒（含排队、道路及复核）/)).toBeTruthy();
- const control=screen.getByLabelText('优化时限');expect(control.getAttribute('aria-describedby')).toBeTruthy();
- fireEvent.change(control,{target:{value:'2000'}});
- expect(screen.getByText(/优化计算上限 2000 秒；总等待上限 3800 秒/)).toBeTruthy();
- fireEvent.change(control,{target:{value:'300'}});
+ const picker=screen.getByRole('group',{name:'优化计算时限'});
+ const radios=within(picker).getAllByRole<HTMLInputElement>('radio');
+ expect(radios.map(radio=>radio.value)).toEqual(['1000','2000','3000']);
+ expect(radios.map(radio=>radio.checked)).toEqual([true,false,false]);
+ expect(picker.getAttribute('aria-describedby')).toBeTruthy();
+ const selected=within(picker).getByRole<HTMLInputElement>('radio',{name:new RegExp(label+'.*'+budget_seconds)});
+ if(!selected.checked)fireEvent.click(selected);
+ expect(radios.filter(radio=>radio.checked)).toEqual([selected]);
+ expect(screen.getByText(new RegExp(`优化计算上限 ${budget_seconds} 秒；总等待上限 ${wall} 秒（含排队、道路及复核）`))).toBeTruthy();
  expect(screen.queryByLabelText('规划道路参考方式')).toBeNull();
+
  fireEvent.click(screen.getByRole('button',{name:'开始规划'}));
- await waitFor(()=>expect(mock.api.mock.calls.some(c=>c[0]==='/planning/jobs'&&c[1]==='POST')).toBe(true));
+ await screen.findByText('任务等待执行');
  const payload=mock.api.mock.calls.find(c=>c[0]==='/planning/jobs'&&c[1]==='POST')![2];
- expect(payload).toMatchObject({snapshot_id:'S',group_id:'G',kind:'OPTIMIZE',budget_seconds:300,call_limit:null});
- expect(payload).not.toHaveProperty('refresh_roads');expect(payload).not.toHaveProperty('draft');
+ expect(payload).toMatchObject({snapshot_id:'S',group_id:'G',expected_head:0,kind:'OPTIMIZE',budget_seconds,call_limit:null,seed:0});
+ expect(payload).not.toHaveProperty('wall_budget_seconds');
+ expect(payload).not.toHaveProperty('refresh_roads');
+ expect(payload).not.toHaveProperty('draft');
+ expect(within(screen.getByRole('status')).getByText(new RegExp(`优化计算上限 ${budget_seconds} 秒；总等待上限 ${wall+15} 秒`))).toBeTruthy();
+ expect((picker as HTMLFieldSetElement).disabled).toBe(true);
+});
+
+it.each([
+ {label:'旧版',options:undefined},
+ {label:'无效档位',options:[null,{budget_seconds:2000,label:'进阶规划'},{budget_seconds:'3000',label:'复杂规划'}]},
+])('$label 能力返回仍提供默认三档',async({options:planning_budget_options})=>{
+ const initial=mock.api.getMockImplementation()!;
+ mock.api.mockImplementation(async(path:string,method='GET')=>path==='/planning/capabilities'?{...cap,default_budget_seconds:300,planning_budget_options}:initial(path,method));
+ render(<PlanPanel day={day} groupId="G" demand={demand} notify={()=>{}}/>);
+ await screen.findByText(/搜索、核算和复核均使用本轮高德回执/);
+ const picker=within(screen.getByRole('group',{name:'优化计算时限'}));
+ expect(picker.getByRole<HTMLInputElement>('radio',{name:/基础规划.*1000/}).checked).toBe(true);
+ expect(picker.getByRole<HTMLInputElement>('radio',{name:/进阶规划.*2000/}).checked).toBe(false);
+ expect(picker.getByRole<HTMLInputElement>('radio',{name:/复杂规划.*3000/}).checked).toBe(false);
+});
+
+it('已有方案再次规划使用所选档位和当前版本',async()=>{
+ const initial=mock.api.getMockImplementation()!;
+ mock.api.mockImplementation(async(path:string,method='GET',body?:unknown)=>{
+  if(path.includes('/plans?'))return {items:[plan],total:1,head_version:1};
+  if(path==='/planning/plans/P')return plan;
+  if(path==='/planning/jobs'&&method==='POST')return {id:'J',kind:'OPTIMIZE',status:'COMPLETED'};
+  return initial(path,method,body);
+ });
+ render(<PlanPanel day={day} groupId="G" demand={demand} notify={()=>{}}/>);
+ await screen.findByRole('heading',{name:'方案 V1'});
+ fireEvent.click(screen.getByRole('radio',{name:/复杂规划.*3000/}));
+ fireEvent.click(screen.getByRole('button',{name:'开始规划'}));
+ await waitFor(()=>expect(mock.api.mock.calls.find(c=>c[0]==='/planning/jobs'&&c[1]==='POST')?.[2]).toMatchObject({
+  snapshot_id:'S',group_id:'G',expected_head:1,kind:'OPTIMIZE',budget_seconds:3000,
+ }));
 });
 
 it('显示服务端实际阶段、轮次、起点和参考费用，并允许取消',async()=>{
@@ -58,7 +103,10 @@ it('显示服务端实际阶段、轮次、起点和参考费用，并允许取�
  expect(screen.queryByText(/已比较.*候选线路/)).toBeNull();
  expect(screen.getByText('当前参考最低费用 ¥62.50')).toBeTruthy();
  expect(screen.getByText('道路复核后确认最终报价')).toBeTruthy();
- expect(screen.getByText(/优化计算上限 900 秒；总等待上限 777 秒（含排队、道路及复核）/)).toBeTruthy();
+ const limits=within(screen.getByRole('status'));
+ expect(limits.getByText(/优化计算上限 900 秒；总等待上限 777 秒（含排队、道路及复核）/)).toBeTruthy();
+ expect(screen.getByRole<HTMLInputElement>('radio',{name:/基础规划.*1000/}).checked).toBe(true);
+ expect(limits.queryByText(/优化计算上限 1000 秒/)).toBeNull();
  expect(screen.queryByText(/道路排队另计/)).toBeNull();
  expect(screen.getByText('多轮搜索').getAttribute('aria-current')).toBe('step');
  fireEvent.click(screen.getByRole('button',{name:'取消任务'}));
