@@ -380,8 +380,13 @@ class PlanningRunner:
                         raise ApiError(409,'TEST_EXPERIMENTS_FORBIDDEN','规划实验开关仅允许隔离 test 环境。')
                     deep_options['experiments'] = dict(test_experiments)
                     deep_options['deadline_limited_candidates'] = True
+                search_start_wait = wait_audit()['total_wait_elapsed_seconds']
                 result = optimize_deep(body, road, payload['budget_seconds'], payload['seed'], cancelled,
                                        **deep_options)
+                algorithm = result.get('algorithm', {})
+                first = algorithm.get('diagnostics', {}).get('first_complete_elapsed_seconds')
+                if first is not None:
+                    algorithm['first_complete_total_wait_seconds'] = round(search_start_wait + first, 6)
                 if test_experiments is not None:
                     result.setdefault('algorithm', {})['test_experiments_override'] = dict(test_experiments)
                 if incumbent_result:compare_manual(result,incumbent_result)

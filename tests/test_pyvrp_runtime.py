@@ -84,6 +84,30 @@ time.sleep(20)
     assert len(processes) == 1 and processes[0][0].poll() is not None
 
 
+def test_generation_cutoff_keeps_feasible_native_initial_assignment_without_an_improvement(monkeypatch):
+    from pyvrp import IteratedLocalSearch
+
+    group = model_group()
+    for task in group['tasks'].values():
+        task['common_unit_price'] = None
+
+    def stop_before_first_iteration(ils, *args, **kwargs):
+        assert ils.initial_solution.is_feasible()
+        ils.params.callbacks.on_start(ils)
+        raise runtime._StageExpired()
+
+    def worker_cutoff(directory, check, deadline):
+        runtime._worker(directory)
+        raise runtime._StageExpired()
+
+    monkeypatch.setattr(IteratedLocalSearch, 'run', stop_before_first_iteration)
+    monkeypatch.setattr(runtime, '_run_worker', worker_cutoff)
+    proposals, details = runtime.generate(group, ALL_DIRECTIONS, seconds=5., seed=0, control=lambda: None)
+    assert details['stop_reason'] == 'NATIVE_GENERATION_DEADLINE_CHECKPOINT'
+    assert len(proposals) == 1 and proposals[0]['vehicle_id'] == 'active'
+    assert sorted(proposals[0]['task_ids']) == ['a', 'b']
+
+
 @pytest.mark.parametrize('mode,expected', [
     ('normal', 'SEARCH_COMPLETED'),
     ('worker_error', 'PYVRP_WORKER_ERROR'),

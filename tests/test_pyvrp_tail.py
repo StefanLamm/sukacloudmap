@@ -193,3 +193,28 @@ def test_tiny_headroom_and_truck_scope_skip_before_receipt_reads():
     assert improve(body, road, incumbent, seconds=0.)[1]['stop_reason'] == 'INSUFFICIENT_HEADROOM'
     result, details = improve(body, TruckRoad.__new__(TruckRoad), incumbent)
     assert result is incumbent and details['stop_reason'] == 'UNSUPPORTED_ROAD'
+
+
+def test_native_proposals_are_repriced_on_this_jobs_sealed_driving_receipts():
+    body, road, data, incumbent, receipts = fixture(provider_request=True)
+    result, details = tail.improve(body, road, incumbent, seconds=8., seed=2,
+                                   control=lambda: None, cancelled=lambda: False, require_connection=True)
+    assert details['native']['version'] == '0.14.0' and details['new_network_calls'] == 0
+    assert details['stop_reason'] == 'ACCEPTED_STRICT_WHOLE_FEE_GAIN'
+    assert result['total_fee'] == '58.00' and complete(data, result)
+    signed_hashes = {r['evidence_hash'] for r in receipts.values()}
+    assert all(edge['provider_evidence_hash'] in signed_hashes
+               for route in result['routes'] for edge in route['segments'])
+
+
+def test_early_warehouse_spokes_alone_defer_the_native_call(monkeypatch):
+    body, road, _, incumbent, receipts = fixture(provider_request=True)
+    departures = {key: item for key, item in receipts.items()
+                  if item['request']['origin']['longitude'] == 118.}
+    road.batch_receipt = departures.get
+    def forbid(*args, **kwargs):
+        pytest.fail('A single-stop-only graph must conserve the early generation allowance.')
+    monkeypatch.setattr(route_pyvrp_runtime, 'generate', forbid)
+    result, details = tail.improve(body, road, incumbent, seconds=5., seed=2,
+                                   control=lambda: None, cancelled=lambda: False, require_connection=True)
+    assert result is incumbent and details['stop_reason'] == 'NO_MEASURED_CONNECTION'

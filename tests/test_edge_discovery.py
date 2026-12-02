@@ -47,6 +47,101 @@ def test_discovery_obeys_cancellation_and_never_reverses_measured_receipts():
     assert ('0','1') in directions and ('1','0') in directions
 
 
+def test_km_direction_completes_current_routes_then_reuses_shared_direction():
+    from app.route_edge_discovery import _KmGapOrder
+    data = measured_problem(5)
+    points = {**data['tasks'], **data['warehouses']}
+    paths = [(('W', '0'), ('0', '1')), (('W', '0'), ('0', '2')),
+             (('W', '3'), ('3', '1')), (('W', '3'), ('3', '2')),
+             (('W', '4'), ('4', '1'))]
+    # W->0 is already measured, and the reverse of 3->1 is also measured.
+    # 0->1/0->2 complete a route immediately. Next comes the shared W->3.
+    known = {('W', '0'), ('1', '3')}
+    proposals = [('W', '4'), ('4', '1'), ('W', '3'), ('3', '1'), ('3', '2'),
+                 ('0', '1'), ('0', '2'), ('W', '0')]
+    road_rows = [(a, b, data['vehicles']['V0']) for a, b in proposals]
+    lookup = lambda a, b: {} if (a['id'], b['id']) in known else None
+    diagnostics = {}
+    order = _KmGapOrder(data, road_rows, paths, lookup, points, lambda: None, diagnostics, set())
+    requests = []
+    for row in road_rows:
+        a, b, _ = order.next(*row)
+        if (a, b) not in known:
+            requests.append((a, b))
+        order.observed((a, b), available=True, queried=(a, b) not in known)
+    assert requests[:3] == [('0', '1'), ('0', '2'), ('W', '3')]
+    assert set(requests) == set(proposals) - known and len(requests) == 7
+    assert diagnostics['km_paths_with_all_directions_added'] == len(paths)
+    assert diagnostics['km_single_gap_queries'] == 5
+    assert diagnostics['km_reused_direction_queries'] == 1
+
+
+def test_km_priority_reorders_the_same_directed_queries_and_respects_controls():
+    from app.routing_engine import RoadError
+    data = measured_problem(10)
+    known = {('W', '0'), ('4', '5')}
+
+    class RecordingRoad(Road):
+        def __init__(self, enabled):
+            super().__init__()
+            self.attempts = []
+            self.deep_experiments = SimpleNamespace(prioritize_km_bridges=enabled)
+        def known_segment(self, a, b):
+            return {} if (a['id'], b['id']) in known else None
+        def segment(self, car, a, b, at):
+            super().segment(car, a, b, at)
+            self.attempts.append((a['id'], b['id']))
+            if self.attempts[-1] == ('0', '1'):
+                raise RoadError('ROAD_UNAVAILABLE', 'No measured direction')
+
+    baseline, improved = RecordingRoad(False), RecordingRoad(True)
+    first = collect_promising_edges(data, baseline, lambda: None)
+    second = collect_promising_edges(data, improved, lambda: None)
+    assert first['direction_order'] == 'BASELINE' and second['direction_order'] == 'KM_ROUTE_GAPS'
+    assert improved.attempts != baseline.attempts
+    assert set(improved.attempts) == set(baseline.attempts)
+    assert len(improved.attempts) == len(set(improved.attempts))
+    assert not known.intersection(improved.attempts)
+    assert first['failures'] == second['failures'] == {'ROAD_UNAVAILABLE': 1}
+    assert second['km_paths_with_all_directions_added'] < second['km_paths_missing_roads']
+    assert second['km_single_gap_queries'] > 0 and second['km_reused_direction_queries'] > 0
+    for reason in ('CANCELLED', 'WALL_BUDGET'):
+        interrupted = RecordingRoad(True)
+        def control():
+            if interrupted.calls == 3:
+                raise StopSearch(reason)
+        with pytest.raises(StopSearch, match=reason):
+            collect_promising_edges(data, interrupted, control)
+        assert interrupted.calls == 3
+
+
+def test_km_priority_preserves_other_quote_groups_mandatory_slots_and_current_plan_replay():
+    data = measured_problem(12)
+    tasks = data['tasks']
+    tasks['5']['common_unit_price'] = None
+    for i in ('9', '10', '11'):
+        tasks[i].update(signature='other',quote={'mode':'BASE_STOPS', 'base_price':'20',
+            'included_stops':3, 'extra_stop_price':'10'})
+    initial = {'routes':[{'vehicle_id':'V0','task_ids':['2','3','4']}], 'common':[]}
+    fixed = {('W','2'), ('2','3'), ('3','4')}
+
+    def sequence(enabled):
+        road = Road()
+        road.fresh_only = True
+        road.deep_experiments = SimpleNamespace(prioritize_km_bridges=enabled)
+        visits = []
+        road.segment = lambda car,a,b,at: visits.append((a['id'], b['id']))
+        collect_promising_edges(data, road, lambda: None, incumbent=initial)
+        return visits
+
+    original, revised = sequence(False), sequence(True)
+    assert len(original) == len(revised) and set(original) == set(revised)
+    for old, new in zip(original, revised):
+        if old in fixed or tasks[old[1]]['quote']['mode'] != 'KM':
+            assert old == new
+        assert (old[1] == '5') == (new[1] == '5')
+
+
 def test_adapter_wall_error_uses_normal_search_interruption_path():
     from app.routing_engine import RoadError
     road=Road()

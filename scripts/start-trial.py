@@ -16,7 +16,8 @@ maps=Settings()
 s=Settings(_env_file=None,environment='test',database_url='sqlite:///'+str(path),public_origin='http://127.0.0.1:8001',allowed_hosts=['127.0.0.1','localhost'],
  planning_road_source='TEST_GRID',truck_live_calls_enabled=False,cookie_namespace='uat',uat_delivery_date=pointer['default_delivery_date'],
  map_provider=maps.map_provider,amap_js_key=maps.amap_js_key,amap_security_js_code=maps.amap_security_js_code,amap_web_service_key=maps.amap_web_service_key,
- amap_rate_limit_path=maps.amap_rate_limit_path,amap_web_qps=maps.amap_web_qps,amap_js_qps=maps.amap_js_qps)
+ amap_rate_limit_path=maps.amap_rate_limit_path,amap_web_qps=maps.amap_web_qps,amap_js_qps=maps.amap_js_qps,
+ amap_driving_qps=maps.amap_driving_qps,amap_truck_qps=maps.amap_truck_qps)
 engine=make_engine(s)
 migrate(engine)
 engine.dispose()

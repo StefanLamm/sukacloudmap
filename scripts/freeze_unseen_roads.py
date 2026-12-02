@@ -24,7 +24,7 @@ import time
 ROOT=Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
 
-from app.config import Settings
+from app.config import MAX_ROAD_QPS, Settings
 from app.coordinates import provider_point
 from app.planning_inputs import content_hash,encode
 from app.road_graph import ReferenceGraph,SCHEMA
@@ -163,7 +163,8 @@ def prepare(index_file,output,*,data_root):
         'jobs':[jobs[key] for key in sorted(jobs)],'sources_read_only':sources,
         'imported_receipts_file':str(receipts),'imported_receipts_sha256':sha(receipts),
         'imported_provider_keys':len(references),'live_missing_provider_keys':len(jobs)-len(references),
-        'unique_provider_keys':len(jobs),'minimum_live_qps_wait_seconds':round(max(0,len(jobs)-len(references)-1)/3,3),
+        'unique_provider_keys':len(jobs),'max_supported_driving_qps':MAX_ROAD_QPS,
+        'minimum_live_qps_wait_seconds':round(max(0,len(jobs)-len(references)-1)/MAX_ROAD_QPS,3),
         'total_call_limit':None,'invalid_source_evidence':dict(invalid),'import_provenance':provenance,
         'solver_results_read':False,'baseline_files_read':False,'external_calls':0,'source_business_database_written':False,
         'shared_measurements_separate_unchanged_hints':True}

@@ -21,15 +21,19 @@ class RateLimitWaitError(Exception):
 
 
 class AMapRateLimiter:
-    def __init__(self, path, *, web_qps=3, js_qps=10, clock=None, timer=None, sleeper=None, max_wait=10):
+    def __init__(self, path, *, web_qps=3, js_qps=10, driving_qps=None, truck_qps=None,
+                 clock=None, timer=None, sleeper=None, max_wait=10):
         self.path = Path(path)
         self.web_qps, self.js_qps = web_qps, js_qps
+        self.driving_qps = web_qps if driving_qps is None else driving_qps
+        self.truck_qps = web_qps if truck_qps is None else truck_qps
         self.clock, self.timer, self.sleep = clock or wall_time, timer or monotonic, sleeper or sleep
         self.max_wait = max_wait
 
     @classmethod
     def from_settings(cls, settings):
-        return cls(settings.amap_rate_limit_path, web_qps=settings.amap_web_qps, js_qps=settings.amap_js_qps)
+        return cls(settings.amap_rate_limit_path, web_qps=settings.amap_web_qps, js_qps=settings.amap_js_qps,
+                   driving_qps=settings.amap_driving_qps, truck_qps=settings.amap_truck_qps)
 
     def connection(self):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -48,10 +52,13 @@ class AMapRateLimiter:
         if service not in {'geocode', 'poi_search', 'driving', 'truck', 'js_map', 'district'}:
             raise ValueError('Unknown AMap service')
 
-    def acquire(self, service, *, cancelled=lambda: False):
+    def acquire(self, service, *, cancelled=lambda: False, prepare_dispatch=None):
         self.validate(service)
-        # A small margin avoids a fourth request at a rolling-second boundary.
-        interval = 1 / (self.js_qps if service == 'js_map' else self.web_qps) + 0.02
+        qps = {'js_map': self.js_qps, 'driving': self.driving_qps, 'truck': self.truck_qps}.get(service, self.web_qps)
+        # Distribute the road dispatch margin over one second. A flat 20ms
+        # per road call at 30 QPS would limit useful throughput to 18.75/s.
+        margin = .02 / qps if service in {'driving', 'truck'} and qps > 3 else .02
+        interval = 1 / qps + margin
         deadline = self.timer() + self.max_wait
         while True:
             if cancelled():
@@ -62,6 +69,7 @@ class AMapRateLimiter:
             try:
                 with closing(self.connection()) as db:
                     db.execute('BEGIN IMMEDIATE')
+                    reserved_at = self.timer()
                     current = self.clock()
                     row = db.execute('SELECT next_at FROM service_pacing WHERE service=?', (service,)).fetchone()
                     delay = max(0, row[0] - current) if row else 0
@@ -70,7 +78,16 @@ class AMapRateLimiter:
                                    (service, current + interval))
                     db.commit()
                 if not delay:
-                    return
+                    if prepare_dispatch is None:
+                        return
+                    prepare_dispatch()
+                    if self.timer() >= deadline:
+                        raise RateLimitWaitError('WAIT_TIMEOUT')
+                    # A slow commit or preparation can compress the observed
+                    # dispatch window. Consume the stale slot and try again.
+                    if self.timer() - reserved_at <= .75 * qps * margin:
+                        return
+                    continue
             except sqlite3.OperationalError as exc:
                 if 'locked' not in str(exc).lower() and 'busy' not in str(exc).lower():
                     raise RateLimitWaitError('STORAGE_UNAVAILABLE') from None

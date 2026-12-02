@@ -25,7 +25,8 @@ s=Settings(_env_file=None,environment='test',database_url='sqlite:///'+str(path)
            map_auto_geocode_enabled=False,uat_delivery_date='2026-08-06' if args.mode=='history' else None,
            map_provider=maps.map_provider,amap_web_service_key=maps.amap_web_service_key,
            amap_js_key=maps.amap_js_key,amap_security_js_code=maps.amap_security_js_code,
-           amap_rate_limit_path=maps.amap_rate_limit_path,amap_web_qps=maps.amap_web_qps,amap_js_qps=maps.amap_js_qps)
+           amap_rate_limit_path=maps.amap_rate_limit_path,amap_web_qps=maps.amap_web_qps,amap_js_qps=maps.amap_js_qps,
+           amap_driving_qps=maps.amap_driving_qps,amap_truck_qps=maps.amap_truck_qps)
 print(f'隔离验收：http://127.0.0.1:{port}；使用原有账号，真实算路已关闭。',flush=True)
 if args.mode=='driving':print('在物流线路规划中选择2026-10-31，查看真实三店驾车参考轨迹。',flush=True)
 uvicorn.run(create_app(s),host='127.0.0.1',port=port,access_log=False)

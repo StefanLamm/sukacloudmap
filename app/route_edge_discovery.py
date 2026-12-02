@@ -4,8 +4,9 @@ Coordinates order proposals only. Every usable metric comes from the normal
 road adapter, including its cache, shared QPS, cancellation and wall deadline.
 The finite neighbourhood is a search operator, never an API call allowance.
 """
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import Decimal
+from heapq import heapify, heappop, heappush
 from math import cos, radians
 from time import monotonic
 
@@ -83,6 +84,144 @@ def compatible_edge_proposals(data, *, neighbours=6, incumbent=None, control=lam
     return [(a, b, row[3]) for (a, b), row in sorted(proposed.items(), key=rank)]
 
 
+def _km_candidate_paths(data, proposals, control):
+    """Plausible short and longer routes on the existing directed neighbourhood.
+
+    These are requests for evidence, not route prices or feasible assignments.
+    Each starts at its warehouse, fits one current vehicle and uses only
+    compatible legs the baseline was already willing to query.
+    """
+    tasks = data['tasks']
+    capacity = defaultdict(int)
+    for car in data['vehicles'].values():
+        if car['available']:
+            warehouse = car['warehouse_id']
+            capacity[warehouse] = max(capacity[warehouse], car['max_pieces'])
+    exits = defaultdict(list)
+    starts = []
+    for a, b, _ in proposals:
+        control()
+        if (tasks[b]['quote'] or {}).get('mode') not in ('KM', 'KM_REGION'):
+            continue
+        if a == tasks[b]['warehouse_id']:
+            starts.append((a, b))
+        else:
+            exits[a].append(b)
+    paths = set()
+    for warehouse, first in starts:
+        # Two different first hops provide alternative whole routes, while
+        # bounding the work independently of the number of possible tours.
+        for second in exits[first][:2]:
+            control()
+            load = tasks[first]['pieces'] + tasks[second]['pieces']
+            route = [(warehouse, first), (first, second)]
+            paths.add(tuple(route))
+            seen = {first, second}
+            while len(route) < 24:
+                control()
+                last = route[-1][1]
+                following = next((i for i in exits[last] if i not in seen
+                                  and load + tasks[i]['pieces'] <= capacity[warehouse]), None)
+                if following is None:
+                    break
+                route.append((last, following))
+                seen.add(following)
+                load += tasks[following]['pieces']
+            paths.add(tuple(route))
+    return paths
+
+
+class _KmGapOrder:
+    """Reorder only slots already occupied by candidate KM directions."""
+
+    def __init__(self, data, proposals, paths, lookup, points, control, diagnostics, protected):
+        self.stats = diagnostics
+        self.routes = defaultdict(list)
+        self.pending = []
+        self.support = Counter()
+        self.ready = Counter()
+        self.known = {}
+        for path in sorted(paths):
+            control()
+            missing = set()
+            for edge in path:
+                if edge not in self.known:
+                    control()
+                    a, b = edge
+                    self.known[edge] = lookup(points[a], points[b]) is not None
+                if not self.known[edge]:
+                    missing.add(edge)
+            if not missing:
+                continue
+            number = len(self.pending)
+            self.pending.append(missing)
+            for edge in missing:
+                self.routes[edge].append(number)
+                self.support[edge] += 1
+            if len(missing) == 1:
+                self.ready[next(iter(missing))] += 1
+        self.rows = {(a, b): (index, car) for index, (a, b, car) in enumerate(proposals)
+                     if (a, b) in self.routes and (a, b) not in protected}
+        # Preserve the original slots for mandatory stops, and the exact order
+        # of a supplied incumbent's legs before its independent fresh replay.
+        self.mandatory = {i for i, t in data['tasks'].items() if t['common_unit_price'] is None}
+        self.heaps = {False: [], True: []}
+        for edge in self.rows:
+            self.heaps[edge[1] in self.mandatory].append((self.rank(edge), edge))
+        for heap in self.heaps.values():
+            heapify(heap)
+        self.taken = set()
+        diagnostics.update(km_candidate_paths=len(paths), km_paths_missing_roads=len(self.pending),
+                           km_single_gap_queries=0, km_reused_direction_queries=0,
+                           km_paths_with_all_directions_added=0)
+
+    def rank(self, edge):
+        # A direction that completes a route wins. Otherwise favour a
+        # direction used by several still viable paths. Familiar baseline
+        # ordering breaks ties, including failed/abandoned alternatives.
+        return (-self.ready[edge], -self.support[edge], self.rows[edge][0])
+
+    def next(self, a, b, car):
+        if (a, b) not in self.rows:
+            return a, b, car
+        heap = self.heaps[b in self.mandatory]
+        while heap:
+            rank, edge = heappop(heap)
+            if edge not in self.taken and rank == self.rank(edge):
+                self.taken.add(edge)
+                return edge[0], edge[1], self.rows[edge][1]
+        raise RuntimeError('Missing scheduled KM direction')
+
+    def observed(self, edge, available, queried):
+        if edge not in self.routes:
+            return
+        if queried:
+            self.stats['km_single_gap_queries'] += int(self.ready[edge] > 0)
+            self.stats['km_reused_direction_queries'] += int(self.support[edge] > 1)
+        changed = set()
+        for number in self.routes[edge]:
+            missing = self.pending[number]
+            if edge not in missing:
+                continue
+            missing.remove(edge)
+            if not available:
+                # This path cannot be completed in this pass. Its remaining
+                # legs keep their votes from other successful alternatives.
+                for other in missing:
+                    self.support[other] -= 1
+                changed.update(missing)
+                missing.clear()
+            elif len(missing) == 1:
+                last = next(iter(missing))
+                self.ready[last] += 1
+                changed.add(last)
+            elif not missing:
+                self.stats['km_paths_with_all_directions_added'] += 1
+        for other in changed:
+            if other in self.rows:
+                heappush(self.heaps[other[1] in self.mandatory], (self.rank(other), other))
+
+
 def collect_promising_edges(data, road, control, *, incumbent=None, phase_wall_seconds=None, diagnostics=None):
     started = monotonic()
     result = {'method':'COMPATIBLE_DIRECTED_NEIGHBOUR_DISCOVERY', 'new_network_calls':0,
@@ -114,18 +253,38 @@ def collect_promising_edges(data, road, control, *, incumbent=None, phase_wall_s
         proposals = compatible_edge_proposals(data, incumbent=incumbent, control=tick,
             initial_measurements=getattr(road, 'fresh_only', False))
         result['proposed_directions'] = len(proposals)
+        gap_order = None
+        prioritize = getattr(getattr(road, 'deep_experiments', None), 'prioritize_km_bridges', False)
+        result['direction_order'] = 'KM_ROUTE_GAPS' if prioritize else 'BASELINE'
+        if prioritize:
+            paths = _km_candidate_paths(data, proposals, tick)
+            protected = set()
+            if incumbent and getattr(road, 'fresh_only', False):
+                for route in incumbent['routes']:
+                    start = data['vehicles'][route['vehicle_id']]['warehouse_id']
+                    ids = route['task_ids']
+                    protected.update(zip([start, *ids], ids))
+            gap_order = _KmGapOrder(data, proposals, paths, lookup, points, tick, result, protected)
         for a, b, car in proposals:
             tick()
+            if gap_order is not None:
+                a, b, car = gap_order.next(a, b, car)
             if lookup(points[a], points[b]) is not None:
                 result['already_known'] += 1
+                if gap_order is not None:
+                    gap_order.observed((a, b), available=True, queried=False)
                 continue
             try:
                 road.segment(car, points[a], points[b],
                              data['warehouses'][car['warehouse_id']]['earliest_departure_at'])
                 result['measured_directions'] += 1
+                if gap_order is not None:
+                    gap_order.observed((a, b), available=True, queried=True)
             except RoadError as exc:
                 if exc.code in {'CANCELLED', 'WALL_BUDGET'}:
                     raise StopSearch(exc.code) from None
+                if gap_order is not None:
+                    gap_order.observed((a, b), available=False, queried=True)
                 result['failures'][exc.code] = result['failures'].get(exc.code, 0) + 1
         result['stop_reason'] = 'PROPOSALS_EXHAUSTED'
     except StopSearch as exc:

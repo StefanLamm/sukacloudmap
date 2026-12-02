@@ -18,6 +18,8 @@ class DeepExperiments:
     critical_edge_collection: bool = False
     pyvrp_group_generation: bool = False
     pyvrp_indexed_current_receipts: bool = False
+    early_km_group_search: bool = False
+    prioritize_km_bridges: bool = False
 
     def __post_init__(self):
         for name in ('candidate_retention', 'native_candidate_retention'):

@@ -44,22 +44,24 @@ def test_shared_instances_remain_within_every_rolling_second(tmp_path, service, 
     assert clock() - starts[0] > (len(starts)-1) / cap
 
 
-def process_acquire(path, queue):
-    gate = AMapRateLimiter(path)
-    for _ in range(3):
-        gate.acquire('driving'); queue.put(time.time())
+def process_acquire(path, queue, cap, count):
+    gate = AMapRateLimiter(path, driving_qps=cap)
+    for _ in range(count):
+        gate.acquire('driving', prepare_dispatch=lambda: None)
+        queue.put(time.time())
 
 
-def test_two_real_processes_share_one_service_limit(tmp_path):
+@pytest.mark.parametrize('cap,count', [(3, 3), (30, 30)])
+def test_two_real_processes_share_one_service_limit(tmp_path, cap, count):
     context = multiprocessing.get_context('spawn'); queue = context.Queue()
-    jobs=[context.Process(target=process_acquire,args=(str(tmp_path/'process.db'),queue)) for _ in range(2)]
+    jobs=[context.Process(target=process_acquire,args=(str(tmp_path/'process.db'),queue,cap,count)) for _ in range(2)]
     try:
         for job in jobs: job.start()
-        starts=sorted(queue.get(timeout=12) for _ in range(6))
+        starts=sorted(queue.get(timeout=12) for _ in range(2 * count))
         for job in jobs:
             job.join(timeout=5); assert job.exitcode == 0
-        assert all(sum(t <= at < t+1 for at in starts) <= 3 for t in starts)
-        assert starts[-1]-starts[0] >= 5/3
+        assert all(sum(t <= at < t+1 for at in starts) <= cap for t in starts)
+        assert starts[-1]-starts[0] >= (2 * count - 1) / cap
     finally:
         for job in jobs:
             if job.is_alive(): job.terminate(); job.join(timeout=5)
@@ -112,9 +114,84 @@ def test_wait_timeout_and_broken_storage_fail_closed(tmp_path):
     assert exc.value.code=='STORAGE_UNAVAILABLE'
 
 
-@pytest.mark.parametrize('field,limit', [('amap_web_qps',4),('amap_js_qps',11),('amap_web_qps',0)])
-def test_config_cannot_exceed_screenshot_caps(field,limit):
+@pytest.mark.parametrize('field,limit', [('amap_web_qps',4),('amap_js_qps',11),('amap_web_qps',0),
+    ('amap_driving_qps',31),('amap_truck_qps',31),('amap_driving_qps',0),('amap_truck_qps',0)])
+def test_config_cannot_exceed_service_caps(field,limit):
     with pytest.raises(ValidationError): Settings(_env_file=None,**{field:limit})
+
+
+@pytest.mark.parametrize('mode,adapter,payload', [('DRIVING', DrivingRoad, driving_response),
+                                                 ('TRUCK', TruckRoad, None)])
+@pytest.mark.parametrize('qps', [3, 30])
+def test_actual_dispatch_respects_configured_rolling_rate(settings, tmp_path, monkeypatch, mode, adapter, payload, qps):
+    clock = Clock()
+    for name, replacement in [('wall_time', clock), ('monotonic', clock), ('sleep', clock.sleep)]:
+        monkeypatch.setattr('app.amap_limits.' + name, replacement)
+    settings.planning_route_mode = mode
+    settings.amap_driving_qps = qps if mode == 'DRIVING' else 7
+    settings.amap_truck_qps = qps if mode == 'TRUCK' else 7
+    settings.amap_web_service_key = SecretStr('MOCK_ONLY')
+    assert settings.road_qps == qps
+    starts = []
+    def handler(request):
+        starts.append(clock())
+        return httpx.Response(200, json=(payload or truck_response)())
+    # Delay the construction of the first request. Granting a slot before
+    # preparation incorrectly bunches that dispatch with the next 30 starts.
+    original_build = httpx.Client.build_request
+    def build_request(client, *args, **kwargs):
+        if not starts:
+            clock.sleep(.2)
+        return original_build(client, *args, **kwargs)
+    monkeypatch.setattr(httpx.Client, 'build_request', build_request)
+    roads = [adapter(settings, transport=httpx.MockTransport(handler), timer=clock) for _ in range(2)]
+    vehicle, origin, destination = truck_data()
+    for i in range(70):
+        road = roads[i % 2]
+        road.segment(vehicle, origin, {**destination, 'id': str(i), 'longitude': str(121.5 + i * .0001)}, AT)
+    peak = max(sum(start <= value < start + 1 for value in starts) for start in starts)
+    assert peak == qps
+    for i, road in enumerate(roads):
+        own = starts[i::2]
+        assert road.stats()['dispatch_peak_one_second'] == max(sum(at <= t < at + 1 for t in own) for at in own)
+
+
+def test_road_limiter_consumes_stale_dispatch_slot(tmp_path):
+    clock = Clock()
+    gate = pacer(tmp_path / 'pacing.db', clock, driving_qps=30)
+    starts = []
+    def prepare():
+        starts.append(clock())
+        if len(starts) == 1:
+            clock.sleep(.1)
+    gate.acquire('driving', prepare_dispatch=prepare)
+    assert len(starts) == 2
+    assert clock() == pytest.approx(100.1)
+
+
+def test_planning_job_reuses_one_connection_pool_and_closes_it(settings, tmp_path, monkeypatch):
+    clock = Clock()
+    created = []
+    original = httpx.Client
+    def open_client(*args, **kwargs):
+        client = original(*args, **kwargs)
+        created.append(client)
+        return client
+    monkeypatch.setattr(httpx, 'Client', open_client)
+    settings.planning_route_mode = 'DRIVING'
+    settings.driving_live_calls_enabled = True
+    settings.amap_web_service_key = SecretStr('MOCK_ONLY')
+    road = DrivingRoad(settings, production_planning=True, fresh_only=True, timer=clock,
+                       limiter=pacer(tmp_path / 'pool.db', clock, driving_qps=30),
+                       transport=httpx.MockTransport(lambda request: httpx.Response(200, json=driving_response())))
+    vehicle, origin, destination = truck_data()
+    try:
+        road.segment(vehicle, origin, destination, AT)
+        road.segment(vehicle, origin, {**destination, 'id': 'second', 'longitude': '121.6'}, AT)
+        assert len(created) == 1 and not created[0].is_closed and road.calls == 2
+    finally:
+        road.close()
+    assert created[0].is_closed
 
 
 @pytest.mark.parametrize('code',sorted(QPS_CODES)+['HTTP_429'])

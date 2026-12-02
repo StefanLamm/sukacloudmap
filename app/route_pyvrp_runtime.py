@@ -322,7 +322,9 @@ def _solve(request, checkpoint_path=None):
     from pyvrp import IteratedLocalSearchCallbacks, IteratedLocalSearchParams, Model, SolveParams
 
     started = monotonic()
-    reserve = min(_MAX_RETURN_RESERVE_SECONDS, max(.05, (request['deadline'] - started) * .05))
+    # The importing interpreter must return its result and unload the native
+    # libraries before the parent deadline. Even tiny solves pay this cost.
+    reserve = min(_MAX_RETURN_RESERVE_SECONDS, max(.18, (request['deadline'] - started) * .05))
     deadline = request['deadline'] - reserve
     clients, groups, edges = (request[k] for k in ('clients', 'groups', 'edges'))
     def stop(_objective=None):
@@ -370,7 +372,16 @@ def _solve(request, checkpoint_path=None):
     next_checkpoint = started
 
     class CandidateObserver(IteratedLocalSearchCallbacks):
-        def on_best(self, best, allow_checkpoint=True):
+        def on_start(self, ils):
+            # An already optimal initial solution never triggers on_best. Keep
+            # its complete allocation for recovery at the generation deadline.
+            if checkpoint_path is not None and ils.initial_solution.is_feasible():
+                self.record(ils.initial_solution, keep_candidates=False, allow_checkpoint=True)
+
+        def on_best(self, best):
+            self.record(best, keep_candidates=True, allow_checkpoint=True)
+
+        def record(self, best, *, keep_candidates, allow_checkpoint):
             nonlocal best_events, next_checkpoint
             instant = monotonic()
             if instant >= request['deadline']:
@@ -387,11 +398,15 @@ def _solve(request, checkpoint_path=None):
                 if order and route.is_feasible():
                     group = route.vehicle_type()
                     proposal = (group, next(members[group]), order)
-                    pending.setdefault(proposal, None)
+                    if keep_candidates:
+                        pending.setdefault(proposal, None)
                     if snapshot is not None:
                         snapshot.append(proposal)
             if snapshot:
-                next_checkpoint = monotonic() + _CHECKPOINT_INTERVAL_SECONDS
+                if keep_candidates:
+                    # A fallback from startup must never delay the first
+                    # checkpoint for a strictly better native solution.
+                    next_checkpoint = monotonic() + _CHECKPOINT_INTERVAL_SECONDS
                 try:
                     _write_checkpoint(checkpoint_path, snapshot, best_events)
                 except (OSError, ValueError):
@@ -404,7 +419,7 @@ def _solve(request, checkpoint_path=None):
     result = model.solve(stop, seed=request['seed'], collect_stats=False, display=False,
                          params=options, missing_value=maximum + 1)
     if result.best.is_feasible():
-        observer.on_best(result.best, allow_checkpoint=False)
+        observer.record(result.best, keep_candidates=True, allow_checkpoint=False)
     return list(pending), {'stop_reason': 'SEARCH_COMPLETED', 'version': _VERSION,
         'iterations': result.num_iterations, 'native_feasible': result.best.is_feasible(),
         'observed_feasible_best_events': best_events, 'worker_solve_elapsed_seconds': round(monotonic() - started, 6),

@@ -456,13 +456,38 @@ def reoptimize_joint_routes(search, *, seconds=None, max_routes=4, max_neighborh
                 return local.remember(candidate)
             local.evaluate = evaluate
             native_pack = local.pack
-            def pack():
+            def pack(*, final=False):
                 nonlocal selecting
                 if local.remaining() >= .075:
+                    options = {}
+                    if large and scalable and local.best['fees_complete'] and not local.best['unassigned']:
+                        # The selector may drop an optional line and assign its
+                        # whole tickets to common delivery. That frees its car
+                        # and costs no more when its measured net cost is >= 0.
+                        # Keep every mandatory column and all generation caches.
+                        useful = [candidate for candidate in local.pool.values()
+                                  if candidate['_hard'] or candidate['_net'] < 0]
+                        row['dominated_optional_columns_skipped'] = len(local.pool) - len(useful)
+                        # Disjoint incumbent routes that are individually
+                        # necessary or strictly cheaper than common cannot
+                        # improve by selecting a subset of themselves.
+                        if len(useful) == len(local.best_routes) and all(
+                            (r['_hard'] or r['_net'] < 0) and
+                            local.pool.get((r['vehicle_id'], r['mask'])) is r
+                            for r in local.best_routes
+                        ):
+                            row['unchanged_pool_selections_skipped'] = row.get('unchanged_pool_selections_skipped', 0) + 1
+                            return
+                        options['selection_candidates'] = useful
+                        if final:
+                            # This is the last operation in the local scope.
+                            # Leave a fifth for binding the selected roads and
+                            # checking/publishing the complete allocation.
+                            options['selection_share'] = .8
                     row['native_selection_runs'] += 1
                     selecting = True
                     try:
-                        native_pack()
+                        native_pack(**options)
                     finally:
                         selecting = False
             local.pack = pack
@@ -564,7 +589,7 @@ def reoptimize_joint_routes(search, *, seconds=None, max_routes=4, max_neighborh
                         _scalable_columns(local, row)
                     else:
                         local.generate()
-                local.pack()
+                local.pack(final=True)
             except StopSearch as exc:
                 row['stop_reason'] = exc.reason
                 if isinstance(getattr(exc,'native_diagnostics',None),dict):

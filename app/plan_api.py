@@ -91,7 +91,7 @@ def capabilities(request:Request,identity:Identity=Depends(authenticated)):
                                        for seconds,label in PLANNING_BUDGET_OPTIONS],
             'wall_wait_policy':default_wall_wait_policy(),
             'automatic_workflow':'DEEP_PORTFOLIO','automatic_road_verification':True,
-            'qps':s.amap_web_qps,'live_time_verified':False,
+            'qps':s.road_qps,'live_time_verified':False,
             'notice':'普通驾车参考：未核验货车限行及计划发车时刻，路线、时序和费用需人工核对，不能确认执行。' if s.planning_route_mode=='DRIVING' else '固定样例已开放；实际货车道路需要独立验证指定发车时间、车牌颜色与限行能力。未核验的专车阻止确认。'}
 
 

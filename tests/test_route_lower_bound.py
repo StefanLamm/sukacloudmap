@@ -182,3 +182,51 @@ def test_cancellation_raises_stop_instead_of_publishing_a_new_bound():
 def test_negative_quote_parameters_cannot_receive_a_nonnegative_cost_certificate():
     body,road,pairs=problem(quote={'mode':'KM','per_km':'-1'})
     with pytest.raises(ValueError):compute_lower_bound(body,road,3)
+
+
+@pytest.mark.parametrize('seed', range(25))
+def test_published_fleet_and_tariff_certificate_bounds_independent_exact_cost(seed):
+    from app.route_lower_bound import planning_cost_certificate
+    from app.routing_engine import normalize
+    body, _, roads = scenario(seed)
+    for task in body['tasks']:
+        if task['common_unit_price'] is None:
+            task['common_unit_price'] = '25'
+    unassigned, exact_cents, *_ = timed_oracle(body, roads)
+    assert unassigned == 0
+    fee = format(Decimal(exact_cents) / 100, '.2f')
+    certificate = planning_cost_certificate(normalize(body), fee)
+    assert Decimal(certificate['lower_bound']) <= Decimal(fee)
+    assert certificate['cost_optimal'] == (Decimal(certificate['absolute_gap']) == 0)
+
+
+def test_published_bound_reserves_mandatory_load_and_relaxes_optional_splits():
+    from app.route_lower_bound import planning_cost_certificate
+    from app.routing_engine import normalize
+    body, _, _ = problem(n=3, cars=1, capacity=6)
+    for task, pieces, rate in zip(body['tasks'], [4, 3, 2], [None, '25', '10']):
+        task.update(pieces=pieces, common_unit_price=rate)
+    # With only two pieces of free capacity, at least 45 yuan of common fees
+    # remains even if travel is free and two thirds of ticket 1 can be split.
+    certificate = planning_cost_certificate(normalize(body), '100.00')
+    assert certificate['lower_bound'] == '45.00'
+    assert certificate['absolute_gap'] == '55.00'
+
+
+def test_published_bound_proves_all_common_and_accounts_for_subcent_route_rounding():
+    from app.route_lower_bound import planning_cost_certificate
+    from app.routing_engine import normalize
+    tariff = {'mode': 'BASE_STOPS', 'base_price': '1.004', 'included_stops': 1, 'extra_stop_price': '1.004'}
+    body, _, _ = problem(n=3, cars=3, quote=tariff)
+    assert Decimal(planning_cost_certificate(normalize(body), '3.00')['lower_bound']) <= 3
+    body['vehicles'] = []
+    assert planning_cost_certificate(normalize(body), '300.00')['cost_optimal']
+
+
+def test_published_bound_rejects_negative_common_cost_and_impossible_mandatory_load():
+    from app.route_lower_bound import planning_cost_certificate
+    from app.routing_engine import normalize
+    body, _, _ = problem(n=2, cars=1, capacity=1, common=None)
+    assert planning_cost_certificate(normalize(body), '0.00') is None
+    body['tasks'][1]['common_unit_price'] = '-1'
+    assert planning_cost_certificate(normalize(body), '0.00') is None

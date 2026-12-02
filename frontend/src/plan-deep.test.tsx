@@ -239,3 +239,21 @@ it('外部算路关闭时说明新专车道路无法核算',async()=>{
  expect(await screen.findByText('当前入口未开放高德算路，无法核算新专车道路。')).toBeTruthy();
  expect(screen.queryByText(/搜索、核算和复核均使用本轮高德回执/)).toBeNull();
 });
+
+it.each([
+ {lower_bound:'50.00',absolute_gap:'20.00',cost_optimal:false,expected:'整单费用下界 ¥50.00 · 距下界 ¥20.00'},
+ {lower_bound:'70.00',absolute_gap:'0.00',cost_optimal:true,expected:'已达到本单费用下界 ¥70.00'},
+])('结果页显示本次输入的费用界与实际取路峰值 $lower_bound',async({expected,...certificate})=>{
+ const initial=mock.api.getMockImplementation()!;
+ const shown={...plan,result:{...result,algorithm:{...result.algorithm,cost_certificate:certificate,
+   first_complete_total_wait_seconds:2.4,road_stats:{calls:60,cache_hits:5,dispatch_peak_one_second:26}}}};
+ mock.api.mockImplementation(async(path:string,method='GET',body?:unknown)=>{
+   if(path.includes('/plans?'))return {items:[shown],total:1,head_version:1};
+   if(path==='/planning/plans/P')return shown;
+   return initial(path,method,body);
+ });
+ render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
+ const line=await screen.findByText(content=>content.includes(expected));
+ expect(line.textContent).toContain('首份完整候选用时 2秒');
+ expect(line.textContent).toContain('本任务请求峰值 26 次/秒');
+});

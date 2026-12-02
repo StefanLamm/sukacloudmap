@@ -56,6 +56,7 @@ def test_input_only_import_preserves_originals_and_hint_regimes(tmp_path):
     manifest=module.prepare(index,tmp_path/'prepared',data_root=root)
     assert manifest['unique_provider_keys']==9 and manifest['imported_provider_keys']==2
     assert manifest['live_missing_provider_keys']==7 and manifest['total_call_limit'] is None
+    assert manifest['max_supported_driving_qps'] == 30 and manifest['minimum_live_qps_wait_seconds'] == .2
     assert not manifest['solver_results_read'] and not manifest['baseline_files_read']
     offline=module.execute(manifest,tmp_path/'offline',wait_seconds=30)
     assert offline['actual_http_attempts']==0 and offline['uncollected_provider_keys']==7

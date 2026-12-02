@@ -16,6 +16,7 @@ from app.api import ApiError
 from app.road_service import DrivingRoad
 from app.planning_inputs import content_hash
 from app.route_metrics import evaluate_candidate
+from app.route_lower_bound import planning_cost_certificate
 from app.route_ortools import optimize_ortools
 from app.route_diagnostics import SearchDiagnostics
 from app.source_provenance import collect_source_provenance
@@ -406,18 +407,17 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
     Small allowances still run the same stages with shorter slices; they do not
     claim the depth or proof of a long multi-hour experiment.
     """
-    data = normalize(body)
     budget = _Budget(road, budget_seconds, cancelled, wall_budget_seconds)
+    data = normalize(body)
     use_live_batch = isinstance(road, DrivingRoad) and getattr(road, 'fresh_only', False)
     short_budget_profile = budget.seconds < 600
-    # Daily planning uses the measured quote-group phase alongside diagnostics
-    # and road discovery on the short profile. Long runs retain their existing
-    # expansion. Explicit experiments keep the phases independently selectable.
+    basic_budget_profile = budget.seconds == 1000
     switches = (DeepExperiments(fragment_merging=False, complete_assignment_pricing=False,
                                joint_reoptimization=False, scalable_joint_search=False,
                                stage_budget_reservation=False, critical_edge_collection=True,
                                pyvrp_group_generation=short_budget_profile,
-                               pyvrp_indexed_current_receipts=bool(short_budget_profile and use_live_batch
+                               early_km_group_search=basic_budget_profile,
+                               pyvrp_indexed_current_receipts=bool((short_budget_profile or basic_budget_profile) and use_live_batch
                                    and getattr(road, 'production_planning', False)
                                    and getattr(getattr(road, 'settings', None), 'road_calls_enabled', False)),
                                generation_selection_loop=(not short_budget_profile and len(data['tasks']) > 8))
@@ -604,7 +604,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
             budget.control()
             raise StopSearch(details['stop_reason'])
 
-    def run_pyvrp_group():
+    def run_pyvrp_group(placement='AFTER_SELECTION', seconds=PYVRP_GROUP_SECONDS):
         nonlocal optional_candidate_count
         stage = 'PYVRP_GROUP_GENERATION'
         before = best_complete or best
@@ -612,14 +612,14 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
         started = budget.elapsed()
         compute_ceiling = budget.seconds * .92
         remaining_wall = budget.wall_seconds - started - final_wall_reserve
-        details = {'skipped': True, 'candidate_count': 0, 'budget_seconds': PYVRP_GROUP_SECONDS}
+        details = {'skipped': True, 'candidate_count': 0, 'budget_seconds': seconds}
         try:
             if best_complete is None:
                 details['stop_reason'] = 'NO_COMPLETE_INCUMBENT'
-                return
-            if min(compute_ceiling - compute_started, remaining_wall) < PYVRP_GROUP_SECONDS:
+                return details
+            if min(compute_ceiling - compute_started, remaining_wall) < seconds:
                 details['stop_reason'] = 'INSUFFICIENT_PHASE_BUDGET'
-                return
+                return details
 
             def phase_control():
                 budget.control()
@@ -630,8 +630,9 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
             from app.route_pyvrp_tail import improve
             emit({'stage': 'COLUMN_SELECTION', 'optimization_phase': stage,
                   'message': '正在按相容报价组生成线路并复核整单费用'})
+            options = {'require_connection': True} if placement != 'AFTER_SELECTION' else {}
             proposal, details = improve(body, road, before,
-                seconds=PYVRP_GROUP_SECONDS, seed=seed, control=phase_control, cancelled=cancelled)
+                seconds=seconds, seed=seed, control=phase_control, cancelled=cancelled, **options)
             # Commit a checked improvement to the in-memory incumbent before
             # polling again. Worker publication still enforces the hard wall.
             if Decimal(proposal['total_fee']) < Decimal(before['total_fee']) and complete(data, proposal):
@@ -648,10 +649,28 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
             stages.append({'stage': stage, 'before_fee': before['total_fee'],
                            'after_fee': after['total_fee'], 'total_fee': after['total_fee'],
                            'fee_reduction': str(Decimal(before['total_fee']) - Decimal(after['total_fee'])),
-                           'budget_seconds': PYVRP_GROUP_SECONDS,
+                           'budget_seconds': seconds, 'placement': placement,
                            'elapsed_seconds': round(budget.elapsed() - started, 6),
                            'compute_seconds': round(budget.compute() - compute_started, 6),
                            'details': details})
+        return details
+
+    group_seconds_left = PYVRP_GROUP_SECONDS
+    early_group_attempted = False
+    retry_group_after_selection = False
+
+    def try_early_group(placement):
+        nonlocal early_group_attempted, retry_group_after_selection, group_seconds_left
+        if not switches.early_km_group_search or early_group_attempted or best_complete is None:
+            return
+        early_group_attempted = True
+        started = budget.elapsed()
+        details = run_pyvrp_group(placement)
+        # If initial discovery has not connected any stores, the regular rounds
+        # may acquire new directions. Share the same fixed allowance on retry.
+        group_seconds_left = max(0., group_seconds_left - (budget.elapsed() - started))
+        retry_group_after_selection = details['stop_reason'] in {
+            'NO_MEASURED_DIRECTIONS', 'NO_MEASURED_CONNECTION', 'SCOPE_INCUMBENT_NOT_MEASURED'}
 
     # Each source run uses the current job's isolated road object. No shared
     # Settings or module-global algorithm functions are changed between seeds.
@@ -728,6 +747,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
                        'fee_reduction':macro_details['direct_fee_reduction'],
                        'complete': best_complete is not None,
                        'elapsed_seconds': macro_details['elapsed_seconds'], 'details': macro_details})
+        try_early_group('AFTER_COLD_SEED')
         search_allowance = budget.seconds * .64
         planned_rounds = max(4, min(128, int(ceil(search_allowance / 45)))) if eligible_count else 0
         profiles = [('HYBRID', 1), ('GUIDED_LOCAL_SEARCH', 4), ('ALNS', 1),
@@ -786,6 +806,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
                     'candidate_count': result.get('algorithm', {}).get('candidate_count', 0)}
             rounds.append(item)
             stages.append(item)
+            try_early_group('AFTER_FIRST_COMPLETE_ROUND')
             budget.control()
         emit({'stage': 'COLUMN_SELECTION', 'message': '正在比较配送方案总费用'})
         search_time_guard()
@@ -837,7 +858,10 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
             emit({'stage': 'COLUMN_SELECTION', 'optimization_phase': 'CANDIDATE_EXPANSION',
                   'message': '正在生成并比较新的线路组合'})
             run_optional_refinement('cycles', 'CANDIDATE_EXPANSION')
-        if switches.pyvrp_group_generation:
+        if switches.early_km_group_search and (not early_group_attempted or retry_group_after_selection):
+            if group_seconds_left >= .5:
+                run_pyvrp_group(seconds=group_seconds_left)
+        elif switches.pyvrp_group_generation and not switches.early_km_group_search:
             run_pyvrp_group()
     except StopSearch as exc:
         stopped = exc.reason
@@ -885,7 +909,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
         if live_driving and chosen['routes']:
             emit({'stage': 'ROAD_VALIDATION', 'message': '正在复核所选线路与道路'})
             before = time.monotonic()
-            qps = max(1, min(3, int(getattr(road.settings, 'amap_web_qps', 3))))
+            qps = max(1, int(getattr(road.settings, 'road_qps', getattr(road.settings, 'amap_web_qps', 3))))
             proof_reserve = max(5., min(20., len(data['tasks']) * .05))
             initial_directions = sum(len(r['task_ids']) for r in chosen['routes'])
             remaining_wall = max(0., budget.wall_seconds - budget.elapsed())
@@ -948,7 +972,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
     for stage_name, enabled in [('JOINT_REOPTIMIZATION', switches.joint_reoptimization),
                                 ('CANDIDATE_EXPANSION', switches.quote_group_rotation or switches.generation_selection_loop or switches.gain_time_allocation),
                                 ('CRITICAL_EDGE_COLLECTION', switches.critical_edge_collection),
-                                ('PYVRP_GROUP_GENERATION', switches.pyvrp_group_generation)]:
+                                ('PYVRP_GROUP_GENERATION', switches.pyvrp_group_generation or switches.early_km_group_search)]:
         if not any(row['stage'] == stage_name for row in stages):
             stages.append({'stage':stage_name, 'elapsed_seconds':0., 'details':{
                 'skipped':True, 'stop_reason':'SWITCH_DISABLED' if not enabled else 'NOT_REACHED_' + stopped,
@@ -978,6 +1002,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
                                   protected_complete_allocations=len(complete_allocations))
     validation['network_started_at'] = validation.get('started_at')
     validation['network_finished_at'] = validation.get('finished_at')
+    cost_certificate = planning_cost_certificate(data, chosen['total_fee'])
     chosen['algorithm'] = {'mode': 'DAILY_DEEP_PORTFOLIO', 'stop_reason': stopped,
         'budget_seconds': budget_seconds, 'elapsed_seconds': round(budget.elapsed(), 4),
         'compute_seconds': round(budget.compute(), 4), 'wall_budget_seconds': budget.wall_seconds,
@@ -1001,6 +1026,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
         'complete_round_allocations': len(complete_allocations),
         'road_stats': road.stats(), 'road_call_budget': call_budget,
         'selection_diagnostics': source_algorithm,
+        'cost_certificate': cost_certificate,
         'optimality_proven': False, 'global_demand_optimality_proven': False,
         'candidate_pool_optimal': False, 'cost_candidate_pool_optimal': False,
         'cost_objective': 'min_unassigned_then_total_fee_then_distance_then_vehicles',

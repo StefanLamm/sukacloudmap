@@ -6,7 +6,7 @@ from time import monotonic
 
 from app.coordinates import provider_point
 from app.planning_inputs import content_hash
-from app.road_service import DRIVING_ENDPOINT, DrivingRoad, TruckRoad, provider_coordinate_key
+from app.road_service import DRIVING_ENDPOINT, DrivingRoad, FixtureRoad, TruckRoad, provider_coordinate_key
 from app.route_columns import select_portfolio
 from app.route_verification import CollectedDrivingRoad, complete, recipe, replay
 from app.routing_engine import RoadError, StopSearch, assemble, common_fee, normalize
@@ -162,6 +162,23 @@ def _measure(road, data, fresh, control):
     warehouse = data['warehouses'][next(iter(tasks.values()))['warehouse_id']]
     ids = sorted(tasks)
     origins = [(None, warehouse), *((i, tasks[i]) for i in ids)]
+    if isinstance(road, FixtureRoad):
+        # Read only the fixture's supplied directed matrix. Selected routes
+        # are still materialized via FixtureRoad with their vehicle/departure.
+        matrix = road.fixture['roads']
+        nodes = {key: pos for pos, key in enumerate(matrix['labels'])}
+        metrics, rows = {}, []
+        for origin_id, origin in origins:
+            for dest in ids:
+                control()
+                if origin['id'] == dest or origin['id'] not in nodes or dest not in nodes:
+                    continue
+                a, b = nodes[origin['id']], nodes[dest]
+                m, s = matrix['directed_distance_m'][a][b], matrix['directed_duration_seconds'][a][b]
+                if type(m) is int and type(s) is int and min(m, s) >= 0:
+                    metrics[origin['id'], dest] = {'meters': m, 'seconds': s}
+                    rows.append((origin_id, dest, m, s))
+        return _MeasuredRoad(road, metrics, {}, fresh=False), rows
     experiments = getattr(road, 'deep_experiments', None)
     if fresh and warehouse['id'] not in tasks and getattr(experiments, 'pyvrp_indexed_current_receipts', False):
         indexed = road.indexed_batch_receipts(control)
@@ -211,7 +228,7 @@ def _measure(road, data, fresh, control):
     return _MeasuredRoad(road, metrics, receipt_keys, fresh), rows
 
 
-def improve(body, road, incumbent, *, seconds, seed, control, cancelled):
+def improve(body, road, incumbent, *, seconds, seed, control, cancelled, require_connection=False):
     """Return a strictly cheaper independently checked whole plan or its incumbent."""
     started = monotonic()
     allowance = min(20., max(0., float(seconds))) if isfinite(seconds) else 0.
@@ -241,7 +258,7 @@ def improve(body, road, incumbent, *, seconds, seed, control, cancelled):
         if allowance < .5:
             return incumbent, details
         fresh = isinstance(road, DrivingRoad) and getattr(road, 'fresh_only', False)
-        if not fresh:
+        if not fresh and not isinstance(road, FixtureRoad):
             if isinstance(road, DrivingRoad):
                 details['stop_reason'] = 'CURRENT_MEASUREMENTS_REQUIRED'
                 return incumbent, details
@@ -274,6 +291,11 @@ def improve(body, road, incumbent, *, seconds, seed, control, cancelled):
         if not rows:
             details['stop_reason'] = 'NO_MEASURED_DIRECTIONS'
             return incumbent, details
+        if require_connection:
+            departures = {dest for origin, dest, _, _ in rows if origin is None}
+            if not any(origin in departures for origin, _, _, _ in rows):
+                details['stop_reason'] = 'NO_MEASURED_CONNECTION'
+                return incumbent, details
         generation_control()
         specs, native = generate(scoped, rows, seconds=generation_deadline - monotonic(), seed=seed,
                                  control=checkpoint, absolute_deadline=generation_deadline)

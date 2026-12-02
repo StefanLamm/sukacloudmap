@@ -55,6 +55,82 @@ def _lp_api():
     return np, linprog, csc_matrix
 
 
+def planning_cost_certificate(data, feasible_fee):
+    """Compare an independently verified complete fee with a whole-input bound.
+
+    Relax travel costs to zero, omit nonnegative surcharges, and allow each
+    optional ticket to be split fractionally. The fractional knapsack optimum
+    upper-bounds the common fees any physically feasible fleet could avoid.
+    """
+    fleet = defaultdict(list)
+    for car in data['vehicles'].values():
+        if car['available']:
+            fleet[car['warehouse_id']].append(car['max_pieces'])
+    counts = defaultdict(int)
+    for task in data['tasks'].values():
+        counts[task['warehouse_id'], task['signature']] += 1
+    unit_cost = {}
+    subcent_depots = set()
+    savings = defaultdict(list)
+    capacity = {warehouse: sum(sizes) for warehouse, sizes in fleet.items()}
+    largest = {warehouse: max(sizes) for warehouse, sizes in fleet.items()}
+    total = Fraction(0)
+    for task in data['tasks'].values():
+        depot, pieces = task['warehouse_id'], task['pieces']
+        signature, quote = task['signature'], task['quote']
+        common = common_fee(pieces, task['common_unit_price'])
+        if pieces < 0 or (common is not None and Decimal(common) < 0):
+            return None
+        if not signature or largest.get(depot, -1) < pieces:
+            if common is None:
+                return None
+            total += _fraction(common)
+            continue
+        group = depot, signature
+        if group not in unit_cost:
+            if quote['mode'].startswith('KM'):
+                if _fraction(quote['per_km']) < 0:
+                    return None
+                unit_cost[group] = Fraction(0)
+            else:
+                if min(_fraction(quote['base_price']), _fraction(quote['extra_stop_price'])) < 0:
+                    return None
+                unit_cost[group] = _minimum_base_average(quote, counts[group])
+                if (unit_cost[group] * 100).denominator != 1:
+                    subcent_depots.add(depot)
+            if _fraction((quote.get('region_surcharge') or {}).get('amount', 0)) < 0:
+                return None
+        dedicated = unit_cost[group]
+        if common is None:
+            capacity[depot] -= pieces
+            if capacity[depot] < 0:
+                return None
+            total += dedicated
+            continue
+        total += _fraction(common)
+        saving = _fraction(common) - dedicated
+        if saving > 0 and pieces > 0:
+            savings[depot].append((saving / pieces, pieces))
+    for depot, choices in savings.items():
+        remaining = max(0, capacity[depot])
+        for saving_per_piece, pieces in sorted(choices, reverse=True):
+            used = min(pieces, remaining)
+            total -= saving_per_piece * used
+            remaining -= used
+            if remaining == 0:
+                break
+    # BASE_STOPS with sub-cent quote parameters can round down once per car.
+    # KM costs were already relaxed to zero, so their rounding is immaterial.
+    total -= Fraction(sum(len(fleet[depot]) for depot in subcent_depots), 200)
+    lower = _floor_money(total)
+    gap = Decimal(feasible_fee) - Decimal(lower)
+    if gap < 0:
+        return None
+    return {'method': 'FROZEN_QUOTES_AND_FLEET_CAPACITY', 'lower_bound': lower,
+            'feasible_fee': feasible_fee, 'absolute_gap': format(gap, '.2f'),
+            'cost_optimal': gap == 0}
+
+
 def _lagrangian_certificate(costs, bounds, equalities, inequalities, eq_dual,
                             ub_dual, constant=Fraction(0), cancelled=lambda: False,
                             expired=lambda: False):

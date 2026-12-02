@@ -405,7 +405,7 @@ class JointSearch:
             states=dict(sorted(following.items(),key=lambda item:self.rank(item[1]))[:128])
         for rows in sorted(states.values(),key=self.rank)[:8]:self.consider(rows)
 
-    def pack(self):
+    def pack(self, *, selection_candidates=None, selection_share=.15):
         self.control();self.pack_count+=1;self.phase='joint_fleet_selection'
         selected=False;solver_finished=False
         try:
@@ -413,8 +413,9 @@ class JointSearch:
         except ImportError:
             select_candidate_routes=None
         if select_candidate_routes and self.pool:
-            allowance=min(10,max(.05,self.remaining()*.15))
-            answer=select_candidate_routes(self.data,list(self.pool.values()),self.best_routes,allowance,self.cancelled)
+            allowance=min(10,max(.05,self.remaining()*selection_share))
+            candidates = list(self.pool.values()) if selection_candidates is None else selection_candidates
+            answer=select_candidate_routes(self.data,candidates,self.best_routes,allowance,self.cancelled)
             if isinstance(answer,tuple):rows,diagnostics=answer
             else:rows=answer.get('routes',[]);diagnostics=answer.get('diagnostics',{})
             self.pack_diagnostics.append(diagnostics)

@@ -66,7 +66,7 @@ def test_manual_accounting_accepts_unlimited_and_preserves_user_sequence(basis,a
     for entity,kind in [(w,'warehouses'),(s,'stores'),(s2,'stores')]:
         assert client.patch('/api/'+kind+'/'+entity['id'],json={'expected_revision':entity['revision'],'crs':'GCJ02','longitude':'121.45','latitude':'31.2'}).status_code==200
     snapshot=frozen(basis);draft={'routes':[{'vehicle_id':v['id'],'task_ids':[s2['id'],s['id']]}],'common_ids':[],'unassigned_ids':[]}
-    cap=client.get('/api/planning/capabilities').json();assert cap['max_calls'] is None and cap['qps']==3
+    cap=client.get('/api/planning/capabilities').json();assert cap['max_calls'] is None and cap['qps']==30
     job=waited(client,new_job(client,snapshot,kind='MANUAL',draft=draft,call_limit=None))
     assert job['status']=='COMPLETED',job
     saved=plan(client,job['plan_id']);assert saved['result']['routes'][0]['task_ids']==[s2['id'],s['id']]

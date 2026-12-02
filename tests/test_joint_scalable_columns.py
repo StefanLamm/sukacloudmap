@@ -79,6 +79,29 @@ def test_common_refill_in_large_cross_city_scope_is_measured_and_whole_ticket():
     complete(search)
 
 
+def test_final_large_selection_keeps_all_mandatory_columns_and_generation_pool(monkeypatch):
+    from app.route_search import JointSearch
+    body, road = problem(n=10, cars=3, common=None, capacity=5)
+    for task in body['tasks'][4:]:
+        task['common_unit_price'] = '1'
+    search, _ = prepared(body, road, [('V0',['0','1']), ('V1',['2','3'])])
+    selections = []
+
+    def capture(local, *, selection_candidates, selection_share):
+        retained = list(local.pool.values())
+        selected = {id(r) for r in selection_candidates}
+        assert all(id(r) in selected for r in retained if r['_hard'])
+        assert all(r['_hard'] or r['_net'] < 0 for r in selection_candidates)
+        assert len(retained) > len(selection_candidates)
+        selections.append(selection_share)
+
+    monkeypatch.setattr(JointSearch, 'pack', capture)
+    result = reoptimize_joint_routes(search, seconds=1, max_neighborhoods=1, native=False)
+    assert len(selections) == 1 and .5 < selections[0] < 1
+    assert result['neighborhoods'][0]['unchanged_pool_selections_skipped'] == 1
+    complete(search)
+
+
 def test_idle_growth_crosses_unprofitable_prefixes_without_a_seven_store_cutoff():
     body,road=problem(n=12,cars=3,common=None,capacity=6)
     for task in body['tasks'][4:]:task['common_unit_price']='10'

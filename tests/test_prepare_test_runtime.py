@@ -187,6 +187,8 @@ def test_snapshot_refresh_keeps_test_data_and_stable_untouched(tmp_path, monkeyp
     assert 'test_local' in (target / '.env').read_text()
     assert (target / 'frontend/dist/index.html').read_text() == 'test frontend'
     assert helper.file_settings(target / '.env').amap_reference_graph_test_enabled is True
+    assert helper.file_settings(target / '.env').amap_truck_qps == 30
+    assert helper.file_settings(target / '.env').amap_driving_qps == 30
 
 
 def test_old_test_config_migration_keeps_independent_settings_and_existing_data(tmp_path, monkeypatch):
@@ -197,6 +199,7 @@ def test_old_test_config_migration_keeps_independent_settings_and_existing_data(
     # Simulate an old runtime before the opt-in field existed, with deliberate
     # independent test choices which a deployment must not reset from stable.
     replacements = {'SUKA_AMAP_WEB_SERVICE_KEY': 'TEST_ONLY_INDEPENDENT_WEB_KEY',
+                    'SUKA_AMAP_DRIVING_QPS': 3, 'SUKA_AMAP_TRUCK_QPS': 15,
                     'SUKA_DRIVING_JOB_MAX_CALLS': 17, 'SUKA_PLANNING_OPTIMIZER_PROFILE': 'ALNS',
                     'SUKA_DRIVING_LIVE_CALLS_ENABLED': True, 'SUKA_PLANNING_COMMON_PENALTY_MULTIPLIER': 1.5}
     lines = [line for line in config.read_text().splitlines()
@@ -210,6 +213,7 @@ def test_old_test_config_migration_keeps_independent_settings_and_existing_data(
     helper.prepare()
     updated = helper.file_settings(config)
     assert updated.amap_reference_graph_test_enabled is True
+    assert (updated.amap_driving_qps, updated.amap_truck_qps) == (3, 15)
     assert updated.amap_web_service_key.get_secret_value() == 'TEST_ONLY_INDEPENDENT_WEB_KEY'
     assert updated.driving_job_max_calls is None and updated.driving_live_calls_enabled
     assert updated.truck_job_max_calls is None

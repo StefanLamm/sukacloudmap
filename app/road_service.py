@@ -5,7 +5,7 @@ instant. Consequently its responses are drafts (TIME_UNVERIFIED), even when the
 restriction flag is good. Never silently promote current-time data to an ETD proof.
 """
 from copy import deepcopy
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import json
 import math
@@ -104,6 +104,9 @@ class TruckRoad:
         self.network_stop_reason = None
         self.io_seconds = 0.
         self.calls = self.hits = self.failures = 0
+        self._recent_dispatches = deque()
+        self._dispatch_peak = 0
+        self._http_client = None
         self.cache_get = cache_get or (lambda key: None); self.cache_put = cache_put or (lambda key, item: None)
         self.local = {}; self.transport = transport; self.cancelled = cancelled
         self.limiter = limiter or AMapRateLimiter.from_settings(settings)
@@ -141,7 +144,7 @@ class TruckRoad:
         self.check_network_control()
         return 6. if self.wall_deadline is None else min(6., max(.001, self.wall_deadline - self.timer()))
 
-    def pace(self, service, *, retry=None):
+    def pace(self, service, *, retry=None, prepare_dispatch=None):
         started=self.timer()
         try:
             self.check_network_control()
@@ -151,17 +154,64 @@ class TruckRoad:
                 def stopped():
                     self.check_network_control()
                     return False
-                self.limiter.acquire(service, cancelled=stopped)
+                acquire = self.limiter.acquire
+                if prepare_dispatch is not None and getattr(acquire, '__func__', None) is AMapRateLimiter.acquire:
+                    acquire(service, cancelled=stopped, prepare_dispatch=prepare_dispatch)
+                    return
+                acquire(service, cancelled=stopped)
+                if prepare_dispatch is not None:
+                    prepare_dispatch()
             self.check_network_control()
         except RateLimitWaitError as exc:
+            self.check_network_control()
             if exc.code == 'CANCELLED':
                 raise RoadError('CANCELLED', '规划已取消') from None
             raise RoadError('ROAD_QPS_WAIT', '高德算路请求正在排队，请稍后重试，当前方案已保留') from None
         finally:
             self.io_seconds+=max(0.,self.timer()-started)
+
+    def _provider_get(self, service, endpoint, params):
+        def before_dispatch(request):
+            def prepare():
+                request.extensions['timeout'] = httpx.Timeout(self.request_timeout()).as_dict()
+
+            self.pace(service, prepare_dispatch=prepare)
+            now = self.timer()
+            while self._recent_dispatches and self._recent_dispatches[0] <= now - 1:
+                self._recent_dispatches.popleft()
+            self._recent_dispatches.append(now)
+            self._dispatch_peak = max(self._dispatch_peak, len(self._recent_dispatches))
+            self.calls += 1
+
+        started = self.timer()
+        previous_io = self.io_seconds
+        try:
+            # The worker closes its adapter on every exit; reuse that job's
+            # connections for routing. Standalone callers retain one-shot I/O.
+            client = self._http_client
+            if client is None:
+                client = httpx.Client(transport=self.transport, follow_redirects=False,
+                                      event_hooks={'request': [before_dispatch]})
+                if self.production_planning:
+                    self._http_client = client
+            try:
+                return client.get(endpoint, params=params)
+            finally:
+                if self._http_client is None:
+                    client.close()
+        finally:
+            # HTTPX dispatch includes the limiter wait already charged by pace.
+            self.io_seconds = previous_io + max(0., self.timer() - started)
+
+    def close(self):
+        if self._http_client is not None:
+            self._http_client.close()
+            self._http_client = None
+
     def stats(self):
         return {'source': 'LIVE', 'calls': self.calls, 'cache_hits': self.hits, 'failures': self.failures,
                 'call_limit': self.call_limit,
+                'dispatch_peak_one_second': self._dispatch_peak,
                  'measurement_policy': 'CURRENT_JOB_PROVIDER_ONLY' if self.fresh_only else 'REFERENCE_CACHE_ALLOWED',
                  'batch_started_at': self.batch_started_at,
                 'total_call_policy': 'PRODUCTION_UNLIMITED' if getattr(self, 'production_planning', False) else 'EXPLICIT_RESEARCH_ALLOWANCE',
@@ -207,16 +257,8 @@ class TruckRoad:
         for attempt in range(2):
             self.check_network_control()
             if self.call_limit is not None and self.calls >= self.call_limit: raise RoadError('ROAD_CALL_BUDGET', '本次货车调用额度已用完')
-            self.pace('truck')
-            self.check_network_control()
             try:
-                io_started=self.timer()
-                try:
-                    with httpx.Client(timeout=self.request_timeout(), transport=self.transport, follow_redirects=False) as client:
-                        self.check_network_control()
-                        self.calls += 1
-                        response = client.get(ENDPOINT, params=params)
-                finally:self.io_seconds+=max(0.,self.timer()-io_started)
+                response = self._provider_get('truck', ENDPOINT, params)
                 self.check_network_control()
                 if response.status_code == 429:
                     log_throttle('truck', 'HTTP_429', attempt)
@@ -303,7 +345,10 @@ class DrivingRoad(TruckRoad):
             self.graph=ReferenceGraph(path)
 
     def close(self):
-        if self.graph is not None:self.graph.close()
+        try:
+            super().close()
+        finally:
+            if self.graph is not None:self.graph.close()
 
     def known_segment(self,origin,destination):
         """Only nonbinding measured hints; accepted routes still use segment()."""
@@ -523,16 +568,8 @@ class DrivingRoad(TruckRoad):
         for attempt in range(2):
             self.check_network_control()
             if self.call_limit is not None and self.calls >= self.call_limit: raise RoadError('ROAD_CALL_BUDGET', '本次高德算路调用额度已用完，保留完整参考方案')
-            self.pace('driving')
-            self.check_network_control()
             try:
-                io_started=self.timer()
-                try:
-                    with httpx.Client(timeout=self.request_timeout(), transport=self.transport, follow_redirects=False) as client:
-                        self.check_network_control()
-                        self.calls += 1
-                        response = client.get(DRIVING_ENDPOINT, params=params)
-                finally:self.io_seconds+=max(0.,self.timer()-io_started)
+                response = self._provider_get('driving', DRIVING_ENDPOINT, params)
                 self.check_network_control()
                 if response.status_code == 429:
                     log_throttle('driving', 'HTTP_429', attempt)

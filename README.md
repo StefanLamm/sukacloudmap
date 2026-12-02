@@ -91,6 +91,8 @@ python3 -m venv .venv
 
 第五至八阶段使用、计算边界及接口见 [规划与人工调整说明](docs/stage5-8-guide.md)，部署和恢复见 [运维交接](docs/deploy-backup-rollback.md)，实际验收结果见 [本轮验证报告](docs/stage5-8-validation.json)。
 
+基础规划的整单费用下界、30 次/秒的取路实测和历史配送日对照见 [基础规划费用验收](docs/planning-cost-30qps.md)。
+
 ## 数据库与迁移
 
 使用 SQLAlchemy，Alembic 当前版本为 `0006_group_workflows`，包含持久化定位队列、独立导入修订标记及需求分组工作流，保留账号、共享记录、基础资料、需求与历史方案。建表、索引、外键及修订号均由迁移管理；启动脚本明确执行迁移，应用检查版本，不隐式建表或自动创建账号。
@@ -121,9 +123,9 @@ SUKA_SECURE_COOKIE=true
 
 默认使用高德JS API 2.0地图和服务端地址解析，新选点保存为GCJ02；已有WGS84/BD09在展示和普通驾车参考请求中显式转换，原坐标不改写，货车接口仍要求核实的GCJ02。在本机`.env`配置`SUKA_AMAP_JS_KEY`、`SUKA_AMAP_SECURITY_JS_CODE`和`SUKA_AMAP_WEB_SERVICE_KEY`。只有JS公开Key通过登录后的配置接口提供给浏览器，安全密钥经同源限定路径代理使用，Web服务Key仅服务端读取，二者不进入前端或日志。`SUKA_MAP_PROVIDER=OPEN`可选用旧版开放地图。
 
-高德请求按当前控制台每秒上限调度：地理编码、关键词搜索、驾车规划各3次/秒，地图认证代理10次/秒，平滑间隔另留20毫秒。主服务、试用和验收服务共用`data/amap/rate-limit.db`，覆盖多页面、后台任务及同机多进程；可以用`SUKA_AMAP_RATE_LIMIT_PATH`指定共用路径。QPS超限会短暂退避重试，地址最多3次、算路最多2次，算路重试计入原任务预算。持续超限只标记当前地址，其他排队记录继续；不维护或限制月调用量。跨主机部署时还需共用限流服务，本轮验证范围为本机。
+驾车和货车算路各自默认每秒最多 30 次。按账号各接口的配额设置 `SUKA_AMAP_DRIVING_QPS` 和 `SUKA_AMAP_TRUCK_QPS`，可填 1 至 30。地理编码、关键词搜索和行政区域查询各自沿用 `SUKA_AMAP_WEB_QPS`（默认 3），地图认证代理沿用 `SUKA_AMAP_JS_QPS`（默认 10）。主服务、试用和验收服务通过 `SUKA_AMAP_RATE_LIMIT_PATH` 共用同一台机器的限流文件，默认位置为 `data/amap/rate-limit.db`。各进程应使用相同的服务配额。服务端返回限流时，同一服务的所有进程共同退避。地址查询最多尝试 3 次，算路最多尝试 2 次，每次都计入任务统计。
 
-本机按用户要求设置`SUKA_PLANNING_ROUTE_MODE=DRIVING`及`SUKA_DRIVING_LIVE_CALLS_ENABLED=true`，`SUKA_DRIVING_JOB_MAX_CALLS=unlimited`取消总次数上限。每个服务仍按每秒最多3次排队，任务可取消并受所选优化时限控制。API的`call_limit:null`表示不设次数上限，`0`只使用缓存，正整数可指定本次预算。普通驾车接口返回的里程、耗时及折线用于参考草稿，仍计算容量、同仓、报价和时间条件，不能作为货车限行证明。高德货车接口此前返回10012，已停止复测付费接口。未来切回TRUCK模式仍需独立完成货车能力验收。
+本机按用户要求设置`SUKA_PLANNING_ROUTE_MODE=DRIVING`及`SUKA_DRIVING_LIVE_CALLS_ENABLED=true`。生产规划可在总等待期限内持续调用，页面显示当前道路模式的每秒上限，任务可取消。普通驾车接口返回的里程、耗时及折线用于参考草稿，仍计算容量、同仓、报价和时间条件，不能作为货车限行证明。高德货车接口此前返回10012，已停止复测付费接口。未来切回TRUCK模式仍需独立完成货车能力验收。
 
 ## 备份和恢复
 

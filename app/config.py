@@ -6,6 +6,7 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[1]
+MAX_ROAD_QPS = 30
 
 
 class Settings(BaseSettings):
@@ -25,6 +26,8 @@ class Settings(BaseSettings):
     amap_reference_graph_path: Path = ROOT / 'data' / 'amap' / 'reference-graph.db'
     amap_reference_graph_test_enabled: bool = False
     amap_web_qps: int = Field(default=3, ge=1, le=3)
+    amap_driving_qps: int = Field(default=MAX_ROAD_QPS, ge=1, le=MAX_ROAD_QPS)
+    amap_truck_qps: int = Field(default=MAX_ROAD_QPS, ge=1, le=MAX_ROAD_QPS)
     amap_js_qps: int = Field(default=10, ge=1, le=10)
     truck_live_calls_enabled: bool = False
     truck_job_max_calls: int | None = Field(default=None, ge=0)
@@ -79,6 +82,10 @@ class Settings(BaseSettings):
     @property
     def road_calls_enabled(self) -> bool:
         return self.driving_live_calls_enabled if self.planning_route_mode == 'DRIVING' else self.truck_live_calls_enabled
+
+    @property
+    def road_qps(self) -> int:
+        return self.amap_driving_qps if self.planning_route_mode == 'DRIVING' else self.amap_truck_qps
 
     @property
     def road_job_max_calls(self) -> int | None:
