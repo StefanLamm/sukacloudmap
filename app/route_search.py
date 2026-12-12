@@ -11,6 +11,7 @@ from decimal import Decimal
 import random
 import time
 
+from app.planning_budget import planning_wall_budget_seconds
 from app.routing_engine import (StopSearch, assemble, check_result, common_fee,
                                 evaluate_route, normalize)
 
@@ -28,7 +29,7 @@ class JointSearch:
         self.baseline=sum(self.common_cost.values(),Decimal(0))
         self.started=time.monotonic();self.seconds=max(0,seconds)
         self.started_io=float(getattr(road,'io_seconds',0))
-        self.wall_limit=self.seconds+min(1800,max(120,self.seconds*2))
+        self.wall_limit = planning_wall_budget_seconds(self.seconds)
         if getattr(road,'wall_deadline',None) is not None:
             self.wall_limit=min(self.wall_limit,max(0.,road.wall_deadline-self.started))
         self.search_seconds=max(0,seconds-min(.25,seconds*.05))

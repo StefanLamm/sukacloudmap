@@ -14,8 +14,33 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 
+def runtime_workspace(workspace):
+    """Resolve the optional local checkout marker without trusting arbitrary paths."""
+    source = Path(workspace).resolve()
+    if source.name != 'test' or source.parent.name != 'output':
+        return source
+    marker = source / 'data/runtime-isolation.json'
+    external = source.parents[1] / '数据库'
+    registry = external / 'data/runtime-isolation.json'
+    try:
+        if not marker.exists():
+            if registry.exists() or marker.is_symlink():
+                raise ValueError
+            return source
+        config = json.loads(marker.read_text())
+        if isinstance(config, dict) and 'runtime_workspace' not in config:
+            return source
+        if (config != {'runtime_workspace': '../../数据库'}
+                or marker.resolve() != marker or registry.resolve() != registry
+                or not registry.is_file() or registry.stat().st_nlink != 1):
+            raise ValueError
+        return external
+    except (ValueError, OSError, RuntimeError):
+        raise RuntimeError('独立数据库目录或运行登记无效，未回退到工作区业务库。') from None
+
+
 def runtime_roots(workspace):
-    workspace = Path(workspace).resolve()
+    workspace = runtime_workspace(workspace)
     pointer = workspace / 'data/runtime-isolation.json'
     if not pointer.exists():
         return None
@@ -67,7 +92,7 @@ def clean_environment():
 
 def qa_runtime_records(workspace):
     """Optional third-runtime records never replace stable/test service roots."""
-    workspace = Path(workspace).resolve()
+    workspace = runtime_workspace(workspace)
     roots = runtime_roots(workspace)
     if roots is None:
         raise RuntimeError('QA 验收必须先有稳定/测试隔离登记。')

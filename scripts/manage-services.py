@@ -16,10 +16,11 @@ from urllib.parse import urlsplit
 
 import httpx
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-from scripts.runtime_isolation import clean_environment, runtime_roots, service_root
+SOURCE_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SOURCE_ROOT))
+from scripts.runtime_isolation import clean_environment, runtime_roots, runtime_workspace, service_root
 
+ROOT = runtime_workspace(SOURCE_ROOT)
 FOLDER = ROOT / 'data/managed-services'
 PYTHON = str(ROOT / '.venv/bin/python')
 SERVICES = {

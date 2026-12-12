@@ -137,6 +137,8 @@ SUKA_SECURE_COOKIE=true
 
 ## 验证
 
+参见[规划架构审查与升级记录](docs/planning-architecture-review.md)，了解分组与方案历史读取、后台任务取消、线路核价和回归验证的边界。
+
 ```bash
 .venv/bin/python -m pytest -q
 ./scripts/build-frontend.sh

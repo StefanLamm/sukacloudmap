@@ -64,7 +64,7 @@ it('选择优化后仍提交人工分车和顺序作为起点，按分组加载�
  const payload=mock.api.mock.calls.find(c=>c[0]==='/planning/jobs'&&c[1]==='POST')?.[2];
  expect(payload.optimize_routes).toBe(true);expect(payload.group_id).toBe('G');expect(payload.draft.routes).toEqual([{vehicle_id:'V',task_ids:['A','B']}]);
  expect(mock.api.mock.calls.some(c=>c[0].includes('/plans?')&&c[0].includes('group_id=G'))).toBe(true);
- expect(mock.api.mock.calls.some(c=>c[0].includes('/jobs?group_id=G'))).toBe(true);
+ expect(mock.api.mock.calls.some(c=>c[0].includes('/jobs?group_id=G&active_only=true'))).toBe(true);
 });
 
 it.each([{seconds:2254,minutes:'37.6'},{seconds:5618,minutes:'93.6'},{seconds:0,minutes:'0'},{seconds:6,minutes:'0.1'}])('等待时长$seconds秒最多显示1位小数，不改变原秒数与报价',async({seconds,minutes})=>{

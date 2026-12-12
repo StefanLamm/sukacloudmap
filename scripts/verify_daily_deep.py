@@ -152,7 +152,10 @@ def run(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--serve',type=Path)
-    p.add_argument('--source',default=str(ROOT/'data/suka.db'));p.add_argument('--graph',default=str(ROOT/'data/amap/reference-graph.db'))
+    from scripts.runtime_isolation import runtime_workspace
+    data = runtime_workspace(ROOT) / 'data'
+    p.add_argument('--source', default=str(data/'suka.db'))
+    p.add_argument('--graph', default=str(data/'amap/reference-graph.db'))
     p.add_argument('--day',default='2026-11-12');p.add_argument('--group',default='test2');p.add_argument('--budget',type=int,default=300)
     p.add_argument('--seed',type=int,default=0);p.add_argument('--output');p.add_argument('--live',action='store_true');p.add_argument('--execute-private',action='store_true')
     args=p.parse_args()

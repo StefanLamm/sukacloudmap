@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import date, datetime, time, timedelta
 import hashlib
 import json
@@ -125,10 +126,13 @@ def management_catalog(db):
     warehouses = {row["id"]: row for row in data["warehouses"]}
     latest = {}
     for version in db.scalars(select(QuoteVersion).order_by(QuoteVersion.version.desc())):
-        latest.setdefault(version.quote_id, quote_json(version))
+        if version.quote_id not in latest:
+            latest[version.quote_id] = quote_json(version)
+    quote_counts = Counter(s["dedicated_quote_id"] for s in data["stores"])
+    warehouse_counts = Counter(s["warehouse_id"] for s in data["stores"])
     for row in data["quotes"]:
         row["latest_version"] = latest[row["id"]]
-        row["store_count"] = sum(s["dedicated_quote_id"] == row["id"] for s in data["stores"])
+        row["store_count"] = quote_counts[row["id"]]
     quote_names = {row["id"]: row["name"] for row in data["quotes"]}
     for row in data["stores"]:
         row.update(infer_region(row))
@@ -139,7 +143,7 @@ def management_catalog(db):
         row["road_profile_missing"] = [label for key, label in PROFILE_FIELDS.items() if row[key] is None]
         row["road_profile_complete"] = not row["road_profile_missing"]
     for row in data["warehouses"]:
-        row["store_count"] = sum(s["warehouse_id"] == row["id"] for s in data["stores"])
+        row["store_count"] = warehouse_counts[row["id"]]
     location_metadata(db, data)
     return data
 
@@ -156,8 +160,22 @@ def receiving_deadline(store, delivery_date, override=None):
             'latest_arrival_source': ('DAY' if override else 'LEGACY') if custom else 'BUSINESS_CLOSE'}
 
 
-def catalog(db, delivery_date: date | None = None, *, infer_regions=True):
-    day = (delivery_date or today()).isoformat()
+def _day_arrangements(db, day):
+    rows = {}
+    for kind, model, key in (("warehouses", WarehouseDay, "warehouse_id"),
+                             ("vehicles", VehicleDay, "vehicle_id"),
+                             ("stores", StoreDay, "store_id")):
+        for override in db.scalars(select(model).where(model.delivery_date == day)):
+            rows[kind, getattr(override, key)] = override
+    return rows
+
+
+def catalog(db, delivery_date: date | None = None, *, infer_regions=True, arrangements=None):
+    delivery_date = delivery_date or today()
+    day = delivery_date.isoformat()
+    # An empty group uses master defaults, never the ungrouped day's overrides.
+    if arrangements is None:
+        arrangements = _day_arrangements(db, day)
     warehouses = list(db.scalars(select(Warehouse).order_by(Warehouse.code)))
     stores = list(db.scalars(select(Store).order_by(Store.code)))
     vehicles = list(db.scalars(select(Vehicle).order_by(Vehicle.plate)))
@@ -170,8 +188,8 @@ def catalog(db, delivery_date: date | None = None, *, infer_regions=True):
         if version.effective_from <= day and version.quote_id not in effective:
             effective[version.quote_id] = version
     warehouse_map = {w.id: w for w in warehouses}
-    warehouse_days = {w.warehouse_id: w for w in db.scalars(select(WarehouseDay).where(WarehouseDay.delivery_date == day))}
-    vehicle_days = {v.vehicle_id: v for v in db.scalars(select(VehicleDay).where(VehicleDay.delivery_date == day))}
+    warehouse_counts = Counter(s.warehouse_id for s in stores)
+    quote_counts = Counter(s.dedicated_quote_id for s in stores)
 
     def common(entity, kind):
         return {"id": entity.id, "revision": entity.revision, "created_at": stamp(entity.created_at), "updated_at": stamp(entity.updated_at),
@@ -180,19 +198,18 @@ def catalog(db, delivery_date: date | None = None, *, infer_regions=True):
     warehouse_rows = []
     for w in warehouses:
         row = common(w, "warehouses")
-        override = warehouse_days.get(w.id)
-        row.update(day_revision=override.revision if override else 0, day_departure_time=override.departure_time if override else w.departure_time,
-                   store_count=sum(s.warehouse_id == w.id for s in stores), day_override=bool(override), location_ready=w.longitude is not None and w.crs == "GCJ02")
+        override = arrangements.get(("warehouses", w.id))
+        row.update(day_revision=override.revision if override else 0, day_departure_time=getattr(override, "departure_time", w.departure_time),
+                   store_count=warehouse_counts[w.id], day_override=bool(override), location_ready=w.longitude is not None and w.crs == "GCJ02")
         warehouse_rows.append(row)
-    store_days = {s.store_id:s for s in db.scalars(select(StoreDay).where(StoreDay.delivery_date == day))}
     store_rows = []
     region_view = infer_region if infer_regions else persisted_region
     for s in stores:
         row = common(s, "stores")
         row.update(region_view(row))
-        override = store_days.get(s.id)
+        override = arrangements.get(("stores", s.id))
         row.update(day_revision=override.revision if override else 0, day_override=bool(override),
-                   **receiving_deadline(s, date.fromisoformat(day), override))
+                   **receiving_deadline(s, delivery_date, override))
         dedicated = allows_dedicated(s.delivery_mode)
         q = effective.get(s.dedicated_quote_id)
         warehouse = warehouse_map[s.warehouse_id]
@@ -214,18 +231,18 @@ def catalog(db, delivery_date: date | None = None, *, infer_regions=True):
     vehicle_rows = []
     for v in vehicles:
         row = common(v, "vehicles")
-        override = vehicle_days.get(v.id)
-        wid = override.warehouse_id if override else v.warehouse_id
+        override = arrangements.get(("vehicles", v.id))
+        wid = getattr(override, "warehouse_id", v.warehouse_id)
         missing = [label for key, label in PROFILE_FIELDS.items() if getattr(v, key) is None]
         row.update(warehouse_name=warehouse_map[v.warehouse_id].name, day_warehouse_id=wid, day_warehouse_name=warehouse_map[wid].name,
-                   day_available=override.available if override else v.available, day_revision=override.revision if override else 0,
+                   day_available=getattr(override, "available", v.available), day_revision=override.revision if override else 0,
                    day_override=bool(override), road_profile_missing=missing, road_profile_complete=not missing, road_verified=False)
         vehicle_rows.append(row)
     quote_rows = []
     for q in quotes:
         row = common(q, "quotes")
         row.update(latest_version=quote_json(latest[q.id]), effective_version=quote_json(effective[q.id]) if q.id in effective else None,
-                   store_count=sum(s.dedicated_quote_id == q.id for s in stores))
+                   store_count=quote_counts[q.id])
         quote_rows.append(row)
     return {"delivery_date": day, "master_revision": db.get(SystemState, 1).master_revision,
             "warehouses": warehouse_rows, "stores": store_rows, "vehicles": vehicle_rows, "quotes": quote_rows}

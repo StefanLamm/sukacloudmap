@@ -1,5 +1,4 @@
 from datetime import date
-import json
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -10,8 +9,11 @@ from sqlalchemy.orm import Session
 from app.api import ApiError, Identity, authenticated, database, event
 from app.models import InputSnapshot, PlanningJob, PlanVersion
 from app.plan_export import export_xlsx
-from app.plan_service import (append_version, default_wall_wait_policy, detail, expect_head,
-                              job_view, meta, planning_wall_budget_seconds, verified_body)
+from app.plan_service import append_version
+from app.plan_queries import detail, expect_head, job_detail, job_view, recent_jobs, verified_body, version_page
+from app.planning_budget import (DEFAULT_MANUAL_BUDGET_SECONDS, DEFAULT_PLANNING_BUDGET_SECONDS,
+                                 MAX_PLANNING_BUDGET_SECONDS, PLANNING_BUDGET_OPTIONS,
+                                 default_wall_wait_policy, planning_wall_budget_seconds)
 from app.planning_inputs import encode, input_context, snapshot_delivery_modes_current, snapshot_input_is_current
 from app.road_service import FixtureRoad, load_fixture
 from app.auto_dedicated import allocate_dedicated
@@ -19,11 +21,6 @@ from app.routing_engine import (check_result, compare_manual, delivery_mode_conf
                                 normalize, optimize, optimize_manual, recalculate)
 
 router=APIRouter(prefix='/api/planning')
-
-PLANNING_BUDGET_OPTIONS = ((1000, '基础规划'), (2000, '进阶规划'), (3000, '复杂规划'))
-DEFAULT_PLANNING_BUDGET_SECONDS = PLANNING_BUDGET_OPTIONS[0][0]
-DEFAULT_MANUAL_BUDGET_SECONDS = 300
-MAX_PLANNING_BUDGET_SECONDS = 24000
 
 
 class Payload(BaseModel):
@@ -148,20 +145,20 @@ def create_job(payload:NewJob,request:Request,identity:Identity=Depends(authenti
     job=PlanningJob(delivery_date=snapshot.delivery_date,group_id=snapshot.group_id,snapshot_id=snapshot.id,kind=payload.kind,
                     request=encode(payload.model_dump()),created_by=identity.account.id,created_by_name=identity.account.display_name)
     db.add(job);db.flush();event(db,identity.account.id,'PLANNING_JOB_CREATED',job.id,f'提交{snapshot.delivery_date}规划任务')
-    db.commit();return job_view(db,job)
+    view = job_view(db, job)
+    db.commit()
+    return view
 
 
 @router.get('/days/{delivery_date}/jobs')
-def jobs(delivery_date:date,group_id:str|None=Query(None,max_length=36),identity:Identity=Depends(authenticated),db:Session=Depends(database)):
-    rows=db.scalars(select(PlanningJob).where(PlanningJob.delivery_date==delivery_date.isoformat(),PlanningJob.group_id==group_id).order_by(PlanningJob.created_at.desc(),PlanningJob.id.desc()).limit(20))
-    return {'items':[job_view(db,row) for row in rows]}
+def jobs(delivery_date: date, group_id: str | None = Query(None, max_length=36), active_only: bool = False,
+         identity: Identity = Depends(authenticated), db: Session = Depends(database)):
+    return recent_jobs(db, delivery_date.isoformat(), group_id, active_only=active_only)
 
 
 @router.get('/jobs/{job_id}')
-def read_job(job_id:str,identity:Identity=Depends(authenticated),db:Session=Depends(database)):
-    job=db.get(PlanningJob,job_id)
-    if not job: raise ApiError(404,'JOB_NOT_FOUND','规划任务不存在。')
-    return job_view(db,job)
+def read_job(job_id: str, identity: Identity = Depends(authenticated), db: Session = Depends(database)):
+    return job_detail(db, job_id)
 
 
 @router.post('/jobs/{job_id}/cancel')
@@ -171,16 +168,14 @@ def cancel_job(job_id:str,identity:Identity=Depends(authenticated),db:Session=De
     if job.status in ['QUEUED','RUNNING']:
         job.cancel_requested=True
         event(db,identity.account.id,'PLANNING_CANCEL_REQUESTED',job.id,'请求停止规划任务')
-    db.commit();return job_view(db,job)
+    view = job_view(db, job)
+    db.commit()
+    return view
 
 
 @router.get('/days/{delivery_date}/plans')
 def versions(delivery_date:date,offset:int=Query(0,ge=0,le=2147483647),limit:int=Query(10,ge=1,le=100),group_id:str|None=Query(None,max_length=36),identity:Identity=Depends(authenticated),db:Session=Depends(database)):
-    day=delivery_date.isoformat();context=input_context(db,day,group_id=group_id)
-    rows=db.scalars(select(PlanVersion).where(PlanVersion.delivery_date==day,PlanVersion.group_id==group_id).order_by(PlanVersion.version.desc()).offset(offset).limit(limit))
-    total=db.scalar(select(func.count()).select_from(PlanVersion).where(PlanVersion.delivery_date==day,PlanVersion.group_id==group_id))
-    head_version=db.scalar(select(func.max(PlanVersion.version)).where(PlanVersion.delivery_date==day,PlanVersion.group_id==group_id)) or 0
-    return {'items':[meta(db,r,context) for r in rows],'total':total,'head_version':head_version}
+    return version_page(db, delivery_date.isoformat(), group_id, offset, limit)
 
 
 @router.get('/plans/{plan_id}')

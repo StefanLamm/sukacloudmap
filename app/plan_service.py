@@ -6,12 +6,17 @@ import threading
 import time
 from time import time as epoch_now
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import defer
 
-from app.api import ApiError, event, stamp
+from app.api import ApiError, event
 from app.database import start_write
 from app.models import Account, InputSnapshot, PlanningJob, PlanVersion, now
-from app.planning_inputs import content_hash, encode, input_context, snapshot_delivery_modes_current, snapshot_input_is_current
+from app.planning_content import content_fields, content_hash, encode
+from app.planning_inputs import input_context, snapshot_delivery_modes_current, snapshot_input_is_current
+# Retain the service imports used by offline verification and append scripts.
+from app.plan_queries import detail, expect_head, head, job_view, meta, verified_body
+from app.planning_budget import default_wall_wait_policy, planning_wall_budget_seconds
 from app.road_service import DrivingRoad, SyntheticRoad, TruckRoad
 from app.auto_dedicated import allocate_dedicated
 from app.routing_engine import RoadError, StopSearch, check_result, compare_manual, normalize, optimize, optimize_manual, recalculate
@@ -21,93 +26,17 @@ from app.source_provenance import collect_source_provenance
 log = logging.getLogger('suka.planning')
 
 
-def planning_wall_budget_seconds(compute_seconds, explicit=None):
-    return explicit if explicit is not None else compute_seconds+min(1800,max(120,compute_seconds*2))
-
-
-def default_wall_wait_policy():
-    return {'formula':'compute + min(1800, max(120, 2 * compute))',
-            'extra_compute_multiplier':2,'extra_min_seconds':120,'extra_max_seconds':1800,
-            'includes_queue':True,'includes_road_wait':True,
-            'scope':'ACCEPTANCE_TO_PUBLICATION_INCLUDING_QUEUE_PREPARATION_ROADS_AND_VERIFICATION',
-            'authority':'SERVER_DEADLINE'}
-
-
-def head(db, day, group_id=None):
-    return db.scalar(select(PlanVersion).where(PlanVersion.delivery_date == day,PlanVersion.group_id==group_id).order_by(PlanVersion.version.desc()).limit(1))
-
-
-def expect_head(db, day, expected, group_id=None):
-    latest = head(db, day, group_id)
-    if (latest.version if latest else 0) != expected:
-        raise ApiError(409, 'PLAN_VERSION_CONFLICT', '方案已有新版本，请刷新后再保存；当前调整不会覆盖他人版本。')
-    return latest
-
-
-def verified_body(row):
-    body = json.loads(row.content)
-    if content_hash(body) != row.content_hash:
-        raise ApiError(500, 'PLAN_INTEGRITY', '保存内容完整性检查失败，请联系管理员。')
-    return body
-
-
-def meta(db, row, context=None):
-    body = verified_body(row); snapshot = db.get(InputSnapshot, row.snapshot_id)
-    context = context or input_context(db, row.delivery_date,group_id=row.group_id)
-    return {'id': row.id, 'delivery_date': row.delivery_date, 'group_id':row.group_id, 'version': row.version, 'parent_id': row.parent_id,
-            'snapshot_id': row.snapshot_id, 'snapshot_version': snapshot.version, 'status': row.status,
-            'input_fingerprint':snapshot.input_fingerprint,
-            'content_hash': row.content_hash, 'note': row.note, 'created_at': stamp(row.created_at), 'created_by': row.created_by_name,
-            'input_changed': not snapshot_input_is_current(db,snapshot,context), 'total_fee': body['result']['total_fee'],
-            'valid': body['result']['check']['valid'], 'confirmable': body['result']['confirmable'],
-            'blocking_issue_count':sum(issue['code']!='DRIVING_REFERENCE' for issue in body['result']['check']['issues']),
-            'reference_notice_count':sum(issue['code']=='DRIVING_REFERENCE' for issue in body['result']['check']['issues']),
-            'unassigned_count': len(body['result']['unassigned']), 'road_source': body['result']['road_source']}
-
-
-def detail(db, row):
-    return {**meta(db, row), **verified_body(row)}
-
-
 def append_version(db, snapshot, result, actor_id, actor_name, parent=None, job_id=None, status='DRAFT', note='', *, control=None):
     latest_version = db.scalar(select(func.max(PlanVersion.version)).where(PlanVersion.delivery_date==snapshot.delivery_date)) or 0
     body = {'schema_version': 1, 'input': verified_body(snapshot), 'input_hash': snapshot.content_hash,
             'result': result, 'snapshot_id': snapshot.id}
     row = PlanVersion(delivery_date=snapshot.delivery_date, group_id=snapshot.group_id,version=latest_version+1,
                       parent_id=parent.id if parent else None, snapshot_id=snapshot.id, job_id=job_id, status=status,
-                      content=encode(body), content_hash=content_hash(body), note=note, created_by=actor_id, created_by_name=actor_name)
+                      **content_fields(body), note=note, created_by=actor_id, created_by_name=actor_name)
     if control:
         control()
     db.add(row); db.flush(); event(db, actor_id, 'PLAN_'+status, row.id, f'{snapshot.delivery_date}方案V{row.version}：{note}'[:240])
     return row
-
-
-def job_view(db, job):
-    payload=json.loads(job.request)
-    compute_seconds=payload.get('budget_seconds',15)
-    plan = db.scalar(select(PlanVersion).where(PlanVersion.job_id == job.id))
-    result = json.loads(job.result) if job.result else None
-    progress = result.get('_progress') if isinstance(result, dict) else None
-    complete = isinstance(result, dict) and 'total_fee' in result and 'check' in result
-    if complete and result.get('algorithm', {}).get('mode') == 'DAILY_DEEP_PORTFOLIO':
-        published=plan is not None and job.status in ('COMPLETED','CANCELLED')
-        stage=('CANCELLED' if job.status == 'CANCELLED' else 'COMPLETE') if published else ('CANCELLED' if job.status=='CANCELLED' else 'FAILED')
-        message=('已保留取消前的完整方案' if job.status == 'CANCELLED' else '深度规划已完成并保存') if published else '计算结果保留在任务中，未保存新方案'
-        progress = {'stage':stage,
-                    'message':message,
-                    'best_fee':result['total_fee'],
-                    'elapsed_seconds':result['algorithm'].get('elapsed_seconds',0)}
-    elif job.status in ('FAILED','CANCELLED'):
-        progress={**(progress if isinstance(progress,dict) else {}),'stage':job.status,
-                  'message':job.error_message or ('已取消，未保存新方案' if job.status=='CANCELLED' else '计算未完成，未保存新方案')}
-    return {'id': job.id, 'delivery_date': job.delivery_date, 'group_id':job.group_id, 'status': job.status, 'kind': job.kind,
-            'cancel_requested': job.cancel_requested, 'budget_seconds':compute_seconds,
-            'wall_budget_seconds':planning_wall_budget_seconds(compute_seconds,payload.get('wall_budget_seconds')),
-            'server_now': stamp(epoch_now()), 'created_at': stamp(job.created_at), 'started_at': stamp(job.started_at),
-            'finished_at': stamp(job.finished_at), 'error_code': job.error_code, 'error_message': job.error_message,
-            'plan_id': plan.id if plan else None, 'progress':progress,
-            'summary': {'total_fee': result['total_fee'], 'valid': result['check']['valid'],
-            'algorithm': result.get('algorithm')} if complete else None}
 
 
 def public_progress(value):
@@ -250,28 +179,57 @@ class PlanningRunner:
             except Exception as exc:
                 log.error('planning_worker_error exception_type=%s', type(exc).__name__)
                 self.stop_event.wait(.5)
+
+    @staticmethod
+    def _expired(instant):
+        return (PlanningJob.status == 'RUNNING') & (
+            PlanningJob.lease_until.is_(None) | (PlanningJob.lease_until < instant))
+
+    @staticmethod
+    def _runnable(job_id, instant):
+        return ((PlanningJob.id == job_id) & (PlanningJob.status == 'RUNNING')
+                & PlanningJob.cancel_requested.is_(False) & (PlanningJob.lease_until >= instant))
+
     def claim(self):
         with self.sessions() as db:
             # Poll read-only first; idle workers never reserve a SQLite writer.
-            pending = db.scalar(select(PlanningJob.id).where(PlanningJob.status == 'QUEUED').order_by(PlanningJob.created_at).limit(1))
-            expired = db.scalar(select(PlanningJob.id).where(PlanningJob.status == 'RUNNING', PlanningJob.lease_until < now()).limit(1))
-            if pending is None and expired is None: return None
+            pending = db.scalar(select(PlanningJob.id).where(
+                (PlanningJob.status == 'QUEUED') | self._expired(now())).limit(1))
+            if pending is None:
+                return None
         with self.sessions() as db:
             start_write(db, self.engine)
-            for job in db.scalars(select(PlanningJob).where(PlanningJob.status == 'RUNNING', PlanningJob.lease_until < now())):
-                job.status = 'FAILED'; job.error_code = 'WORKER_INTERRUPTED'; job.error_message = '服务中断，原输入已保留，请重新规划。'; job.finished_at = now()
-            job = db.scalar(select(PlanningJob).where(PlanningJob.status == 'QUEUED').order_by(PlanningJob.created_at).limit(1))
-            if job is None: db.commit(); return None
-            if job.cancel_requested:
-                job.status='CANCELLED'; job.finished_at=now(); db.commit(); return None
-            payload = json.loads(job.request)
-            job.status='RUNNING'; job.started_at=now(); job.lease_until=now()+60
-            db.commit(); return job.id
-    def renew_lease(self,job_id):
+            instant = now()
+            db.execute(update(PlanningJob).where(self._expired(instant)).values(
+                status='FAILED', error_code='WORKER_INTERRUPTED', finished_at=instant,
+                error_message='服务中断，原输入已保留，请重新规划。'))
+            # The worker parses the request only after the claim is durable.
+            # A damaged payload must fail its own job without blocking the queue.
+            job = db.execute(select(PlanningJob.id, PlanningJob.cancel_requested).where(
+                PlanningJob.status == 'QUEUED').order_by(PlanningJob.created_at, PlanningJob.id).limit(1)).first()
+            if job is None:
+                db.commit()
+                return None
+            values = (dict(status='CANCELLED', finished_at=instant) if job.cancel_requested else
+                      dict(status='RUNNING', started_at=instant, lease_until=instant + 60))
+            db.execute(update(PlanningJob).where(PlanningJob.id == job.id).values(**values))
+            db.commit()
+            return None if job.cancel_requested else job.id
+
+    def _update_running(self, job_id, *, progress=None):
+        """Heartbeat and public progress share a lease check under the writer lock."""
         with self.sessions() as db:
-            start_write(db,self.engine);job=db.get(PlanningJob,job_id)
-            if job is None or job.status!='RUNNING' or job.cancel_requested or job.lease_until is None or job.lease_until<now():return False
-            job.lease_until=now()+60;db.commit();return True
+            start_write(db, self.engine)
+            instant = now()
+            values = {'lease_until': instant + 60} if progress is None else {'result': progress}
+            changed = db.execute(update(PlanningJob).where(
+                self._runnable(job_id, instant)).values(**values)).rowcount
+            db.commit()
+            return changed == 1
+
+    def renew_lease(self, job_id):
+        return self._update_running(job_id)
+
     def run(self, job_id):
         job_started=time.monotonic()
         job_epoch_started=epoch_now()
@@ -311,8 +269,8 @@ class PlanningRunner:
         road=None
         try:
             with self.sessions() as db:
-                job = db.get(PlanningJob, job_id)
-                if job is None:return
+                job = db.get(PlanningJob, job_id, options=[defer(PlanningJob.result)])
+                if job is None or job.status != 'RUNNING':return
                 payload = json.loads(job.request)
                 # Acceptance, queue, preparation, search and verification share
                 # one wall allowance. created_at is a seconds-floor timestamp;
@@ -329,17 +287,21 @@ class PlanningRunner:
                             'deadline':wall_deadline,'deadline_epoch':accepted_epoch+wall_budget}
                 if time.monotonic()>=wall_deadline:raise StopSearch('WALL_BUDGET')
                 snapshot = db.get(InputSnapshot, job.snapshot_id); body = verified_body(snapshot)
-                parent_result = verified_body(db.get(PlanVersion,payload['parent_id']))['result'] if payload.get('parent_id') else None
-                latest=head(db,job.delivery_date,job.group_id)
-                incumbent_result=verified_body(latest)['result'] if latest and latest.snapshot_id==snapshot.id else None
+                parent_result = incumbent_result = None
+                if job.kind == 'OPTIMIZE':
+                    latest = head(db, job.delivery_date, job.group_id, include_content=False)
+                    if latest and latest.snapshot_id == snapshot.id:
+                        incumbent_result = verified_body(latest)['result']
+                elif payload.get('parent_id'):
+                    parent_result = verified_body(db.get(PlanVersion, payload['parent_id']))['result']
             heartbeat_thread=threading.Thread(target=heartbeat,name='suka-planning-heartbeat',daemon=True);heartbeat_thread.start()
             last_poll = [0, False]
             def cancelled():
                 if self.stop_event.is_set() or lost_lease.is_set(): return True
                 if time.monotonic()-last_poll[0] >= .2:
                     with self.sessions() as db:
-                        current=db.get(PlanningJob,job_id)
-                        last_poll[:] = [time.monotonic(),current is None or current.status!='RUNNING' or current.cancel_requested or current.lease_until is None or current.lease_until<now()]
+                        active = db.scalar(select(PlanningJob.id).where(self._runnable(job_id, now())))
+                        last_poll[:] = [time.monotonic(), active is None]
                 return last_poll[1]
             def publication_deadline():
                 if time.monotonic()>=wall_deadline:raise StopSearch('WALL_BUDGET')
@@ -353,12 +315,8 @@ class PlanningRunner:
                 instant=time.monotonic()
                 if state['stage']==last_progress[1] and instant-last_progress[0]<1:return
                 try:
-                    with self.sessions() as progress_db:
-                        start_write(progress_db,self.engine)
-                        current=progress_db.get(PlanningJob,job_id)
-                        if current is None or current.status!='RUNNING' or current.cancel_requested:return
-                        current.result=encode({'_progress':state});progress_db.commit()
-                    last_progress[:]=[instant,state['stage']]
+                    if self._update_running(job_id, progress=encode({'_progress': state})):
+                        last_progress[:] = [instant, state['stage']]
                 except Exception as exc:
                     # A transient progress-write conflict must not discard a
                     # valid optimization incumbent. The lease/cancel gates
@@ -420,16 +378,28 @@ class PlanningRunner:
                 worker_preparation_seconds=round(preparation_seconds,6),
                 total_call_policy='PRODUCTION_UNLIMITED' if self.settings.planning_road_source!='TEST_GRID' else 'ISOLATED_FIXTURE')
             with self.sessions() as db:
-                start_write(db,self.engine); current = db.get(PlanningJob,job_id)
+                start_write(db, self.engine)
+                current = db.get(PlanningJob, job_id, options=[defer(PlanningJob.request), defer(PlanningJob.result)])
                 if current is None or current.status != 'RUNNING':return
                 if wall_publication_gate(current,result):db.commit();return
-                if current.lease_until < now():
+                if current.lease_until is None or current.lease_until < now():
                     current.status='FAILED';current.error_code='WORKER_INTERRUPTED';current.error_message='任务租约已过期，原输入保留，请重新规划。';current.finished_at=now();db.commit();return
-                current.result=encode(result); current.finished_at=now()
+                stopped = result.get('algorithm', {}).get('stop_reason') == 'CANCELLED' or current.cancel_requested
+                if current.kind == 'MANUAL' and stopped:
+                    # Manual recalculation can return an incomplete draft. A late
+                    # cancellation must not publish it or replace the user's edits.
+                    current.status = 'CANCELLED'
+                    current.error_code = 'CANCELLED'
+                    current.error_message = '人工重算已取消，未保存新方案。'
+                    current.result = encode({'algorithm': wait_audit()})
+                    current.finished_at = now()
+                    db.commit()
+                    return
                 snapshot=db.get(InputSnapshot,current.snapshot_id)
-                latest=head(db,current.delivery_date,current.group_id)
-                actor=db.get(Account,current.created_by)
-                if current.kind=='OPTIMIZE' and (actor is None or not actor.active or actor.deleted_at is not None):
+                latest=head(db,current.delivery_date,current.group_id,include_content=False)
+                actor = db.scalar(select(Account.id).where(
+                    Account.id == current.created_by, Account.active.is_(True), Account.deleted_at.is_(None)))
+                if actor is None:
                     current.status='FAILED';current.error_code='ACCOUNT_DISABLED';current.error_message='发起账号已停用，计算结果保留在任务中，未新增方案。'
                 elif current.kind=='OPTIMIZE' and not snapshot_input_is_current(
                         db,snapshot,input_context(db,current.delivery_date,group_id=current.group_id)):
@@ -441,8 +411,8 @@ class PlanningRunner:
                 elif (latest.version if latest else 0) != payload['expected_head']:
                     current.status='FAILED';current.error_code='PLAN_VERSION_CONFLICT';current.error_message='重算期间已有新方案，结果保留，请刷新后重新操作。'
                 else:
-                    parent=db.get(PlanVersion,payload['parent_id']) if payload.get('parent_id') else latest
-                    stopped=result.get('algorithm',{}).get('stop_reason') == 'CANCELLED' or current.cancel_requested
+                    parent = (db.get(PlanVersion, payload['parent_id'], options=[defer(PlanVersion.content)])
+                              if payload.get('parent_id') else latest)
                     if wall_publication_gate(current,result):db.commit();return
                     current.result=encode(result)
                     append_version(db,snapshot,result,current.created_by,current.created_by_name,parent,current.id,
@@ -453,8 +423,11 @@ class PlanningRunner:
                     current.finished_at=now()
                     db.flush()
                     publication_deadline()
+                    if current.lease_until < now():
+                        raise ApiError(409, 'WORKER_INTERRUPTED', '任务租约已过期，原输入保留，请重新规划。')
                     db.commit()
                     return
+                current.result = encode(result)
                 current.finished_at=now()
                 db.commit()
         except Exception as exc:
@@ -464,7 +437,7 @@ class PlanningRunner:
             elif isinstance(exc,RoadError) and exc.code in {'CANCELLED','WALL_BUDGET','LIVE_CALLS_DISABLED'}:
                 exc=ApiError(409,exc.code,exc.message)
             with self.sessions() as db:
-                start_write(db,self.engine); job=db.get(PlanningJob,job_id)
+                start_write(db,self.engine); job=db.get(PlanningJob,job_id,options=[defer(PlanningJob.request)])
                 if job is None or job.status != 'RUNNING':return
                 if wall_state is not None:
                     saved=result if result_verified and isinstance(exc,ApiError) and exc.code=='WALL_BUDGET' else None

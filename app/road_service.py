@@ -17,7 +17,7 @@ import httpx
 from app.config import ROOT
 from app.amap_limits import AMapRateLimiter, QPS_CODES, RateLimitWaitError, log_throttle
 from app.coordinates import provider_point
-from app.planning_inputs import content_hash
+from app.planning_content import content_hash
 from app.routing_engine import RoadError
 
 PROFILE = ['plate', 'size', 'cartype', 'plate_color', 'length_m', 'width_m', 'height_m', 'rated_load_t', 'full_gross_t', 'axles']

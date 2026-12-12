@@ -20,7 +20,7 @@ from pydantic import SecretStr
 from sqlalchemy.engine import make_url
 from app.config import Settings
 from scripts.backup_sqlite import backup
-from scripts.runtime_isolation import runtime_roots
+from scripts.runtime_isolation import runtime_roots, runtime_workspace
 
 
 def private_json(path, value):
@@ -180,17 +180,18 @@ def _prepare(*, committed_only=False):
     else:
         listing = ['git', 'ls-files', '-c', '-o', '--exclude-standard', '-z']
         files = subprocess.check_output(listing, cwd=ROOT).decode().split('\0')
-    roots = runtime_roots(ROOT)
+    workspace = runtime_workspace(ROOT)
+    roots = runtime_roots(workspace)
     if roots is None:
         raise RuntimeError('请先冻结并登记稳定版独立运行目录。')
     stable = roots['stable_root']
-    target = roots.get('test_root', ROOT / 'data/runtimes/test-working')
+    target = roots.get('test_root', workspace / 'data/runtimes/test-working')
     if target == stable or target.is_symlink():
         raise RuntimeError('测试目录不能与稳定目录相同或使用链接。')
     check_existing_runtime(target)
     # A stopped listener alone is insufficient: a tunnel may still be starting.
     for name in ('test', 'test-external'):
-        record = ROOT / 'data/managed-services' / (name + '.json')
+        record = workspace / 'data/managed-services' / (name + '.json')
         if record.exists():
             pid = json.loads(record.read_text())['pid']
             process = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True)
@@ -270,7 +271,7 @@ def _prepare(*, committed_only=False):
         shutil.copy2(stable / 'data/external-test/settings.json', external / 'settings.json')
     private_json(previous, {'branch': 'test', 'base_commit': commit, 'files': hashes})
     if 'test_root' not in roots:
-        registry = ROOT / 'data/runtime-isolation.json'
+        registry = workspace / 'data/runtime-isolation.json'
         private_json(registry, {**json.loads(registry.read_text()), 'test_root': str(target)})
     print(json.dumps({'status': 'PREPARED', 'test_root': str(target), 'database_initialized': initialized,
                       'reference_graph_initialized': graph_initialized, 'source_files': len(hashes)}, ensure_ascii=False))
@@ -278,7 +279,7 @@ def _prepare(*, committed_only=False):
 
 def prepare(*, committed_only=False):
     # Use the service manager's lock: start/stop cannot race a snapshot update.
-    folder = ROOT / 'data/managed-services'
+    folder = runtime_workspace(ROOT) / 'data/managed-services'
     folder.mkdir(parents=True, mode=0o700, exist_ok=True)
     with (folder / 'manager.lock').open('a') as lock:
         os.chmod(lock.name, 0o600)

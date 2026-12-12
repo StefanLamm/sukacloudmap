@@ -5,7 +5,7 @@ from math import isfinite
 from time import monotonic
 
 from app.coordinates import provider_point
-from app.planning_inputs import content_hash
+from app.planning_content import content_hash
 from app.road_service import DRIVING_ENDPOINT, DrivingRoad, FixtureRoad, TruckRoad, provider_coordinate_key
 from app.route_columns import select_portfolio
 from app.route_verification import CollectedDrivingRoad, complete, recipe, replay

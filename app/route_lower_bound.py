@@ -17,7 +17,7 @@ import hashlib
 from math import isfinite
 from time import monotonic
 
-from app.planning_inputs import content_hash
+from app.planning_content import content_hash
 from app.routing_engine import RoadError, StopSearch, common_fee, normalize, regional_extra
 
 

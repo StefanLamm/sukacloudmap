@@ -14,7 +14,8 @@ import time
 
 from app.api import ApiError
 from app.road_service import DrivingRoad
-from app.planning_inputs import content_hash
+from app.planning_budget import planning_wall_budget_seconds
+from app.planning_content import content_hash
 from app.route_metrics import evaluate_candidate
 from app.route_lower_bound import planning_cost_certificate
 from app.route_ortools import optimize_ortools
@@ -37,8 +38,7 @@ class _Budget:
         self.road, self.seconds, self.cancelled = road, max(0., float(seconds)), cancelled
         self.started = time.monotonic()
         self.io_started = float(getattr(road, 'io_seconds', 0))
-        self.wall_seconds = (self.seconds + min(1800., max(120., self.seconds * 2))
-                             if wall_seconds is None else float(wall_seconds))
+        self.wall_seconds = float(planning_wall_budget_seconds(self.seconds, wall_seconds))
         if getattr(road, 'wall_deadline', None) is not None:
             self.wall_seconds = min(self.wall_seconds, max(0., road.wall_deadline - self.started))
         if not isfinite(self.wall_seconds) or self.wall_seconds < 0:

@@ -288,15 +288,17 @@ def register_qa(workspace, target, name):
 
 
 def prepare(workspace, source, name, experiments=None):
-    from scripts.runtime_isolation import runtime_roots, validate_test_runtime
-    workspace, source = Path(workspace).resolve(), Path(source).resolve()
+    from scripts.runtime_isolation import runtime_roots, runtime_workspace, validate_test_runtime
+    checkout, source = Path(workspace).resolve(), Path(source).resolve()
+    workspace = runtime_workspace(checkout)
     experiments = validate_test_experiments(experiments)
     if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', name):
         raise RuntimeError('QA 名称仅允许小写字母、数字、短横线及下划线。')
     roots = runtime_roots(workspace)
     if not roots or 'test_root' not in roots:
         raise RuntimeError('缺少已登记独立测试版。')
-    if source == workspace or source in roots.values() or not source.is_relative_to(workspace / 'data'):
+    if (source in (checkout, workspace, *roots.values())
+            or not any(source.is_relative_to(folder / 'data') for folder in (checkout, workspace))):
         raise RuntimeError('QA 必须显式使用 data 下独立源码，不能追随工作区或既有运行服务。')
     source_settings = settings_from_file(roots['test_root'] / '.env')
     source_db = validate_test_runtime(roots['test_root'], source_settings)

@@ -20,7 +20,7 @@ let saved=false;
 beforeEach(()=>{saved=false;call.mockReset();call.mockImplementation(async(path:string,method='GET')=>{
  if(path==='/planning/capabilities')return {road_source:'TEST_GRID',live_calls_enabled:false,truck_key_configured:false,max_calls:0};
  if(path.includes('/days/')&&path.includes('/plans'))return {items:[plan(saved?2:1)],total:saved?2:1,head_version:saved?2:1};
- if(path.includes('/days/')&&path.endsWith('/jobs'))return {items:[]};
+ if(path.includes('/days/')&&path.split('?')[0].endsWith('/jobs'))return {items:[]};
  if(path==='/planning/plans/P1')return plan();
  if(path==='/planning/plans/P2')return plan(2);
  if(path==='/planning/jobs'&&method==='POST')return {id:'J',status:'QUEUED',kind:'MANUAL',plan_id:null};

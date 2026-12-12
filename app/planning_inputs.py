@@ -1,6 +1,5 @@
 """Current daily input and immutable snapshots. No routing or road verification."""
 from datetime import date, datetime, time, timedelta
-import hashlib
 import json
 
 from sqlalchemy import func, select
@@ -11,17 +10,10 @@ from app.delivery_modes import configuration_warnings
 from app.master_schemas import BEIJING
 from app.demand_groups import get_group, group_catalog
 from app.models import DailyDemand, DemandDay, DemandImport, InputSnapshot, Store
+from app.planning_content import content_fields, content_hash, encode
 from app.regions import REGION_FIELDS
 
 SCHEMA_VERSION = 1
-
-
-def encode(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
-
-
-def content_hash(value):
-    return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
 def _fingerprint_rows(rows):
@@ -197,7 +189,7 @@ def freeze(db, day, actor_id, actor_name, context=None, group_id=None):
         return latest
     body = frozen_body(day, context)
     snapshot = InputSnapshot(delivery_date=day, group_id=group_id, version=(db.scalar(select(func.max(InputSnapshot.version)).where(InputSnapshot.delivery_date==day)) or 0)+1, demand_revision=context['revision'],
-                             input_fingerprint=context['fingerprint'], content_hash=content_hash(body), content=encode(body),
+                             input_fingerprint=context['fingerprint'], **content_fields(body),
                              created_by=actor_id, created_by_name=actor_name)
     db.add(snapshot); db.flush()
     event(db, actor_id, 'INPUT_SNAPSHOT_CREATED', snapshot.id, f'冻结{day}规划输入V{snapshot.version}，{len(context["rows"])}票')

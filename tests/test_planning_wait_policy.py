@@ -49,3 +49,21 @@ def test_omitted_manual_budget_keeps_manual_defaults(basis, app):
     job = new_job(client, frozen(basis), kind='MANUAL', draft=draft)
     assert job['status'] == 'QUEUED'
     assert job['budget_seconds'] == 300 and job['wall_budget_seconds'] == 900
+
+
+def test_searches_and_api_follow_one_wait_policy(monkeypatch):
+    from app import planning_budget
+    from app.route_deep import _Budget
+    from app.route_search import JointSearch
+    from app.routing_engine import normalize
+    from test_route_neighborhood import problem
+
+    body, road = problem(n=2)
+    data = normalize(body)
+    monkeypatch.setattr(planning_budget, 'EXTRA_MULTIPLIER', 3)
+    assert planning_budget.default_wall_wait_policy()['extra_compute_multiplier'] == 3
+    for seconds, expected in ((5, 125), (300, 1200), (1000, 2800)):
+        assert planning_budget.planning_wall_budget_seconds(seconds) == expected
+        assert _Budget(road, seconds, lambda: False).wall_seconds == expected
+        assert JointSearch(data, road, seconds, 1, lambda: False).wall_limit == expected
+    assert _Budget(road, 300, lambda: False, wall_seconds=77).wall_seconds == 77

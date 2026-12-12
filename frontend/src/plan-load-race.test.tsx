@@ -26,7 +26,7 @@ for(const phase of ['history','plan'] as const)it(`迟到的初始${phase==='his
   if(path==='/planning/capabilities')return {road_source:'TEST_GRID',live_calls_enabled:false,max_calls:0};
   if(path.includes('/plans?'))return phase==='history'?slowHistory.promise:history;
   if(path==='/planning/plans/P')return phase==='plan'?slowPlan.promise:saved;
-  if(path.endsWith('/jobs'))return {items:[]};
+  if(path.split('?')[0].endsWith('/jobs'))return {items:[]};
   if(path==='/planning/examples/MIXED_56'||path.startsWith('/planning/examples/MIXED_56/recalculate'))return example;
   throw Error('Unhandled '+method+' '+path);
  });

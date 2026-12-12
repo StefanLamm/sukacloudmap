@@ -91,7 +91,7 @@ def allocate_dedicated(body, draft, road, control=None, optimize_routes=False):
         else:
             # Large deliveries get several packing orders. Large pieces first
             # avoids spending the remaining capacity on small tickets too early.
-            ordered=sorted(automatic,key=lambda i:(-tasks[i]['pieces'],tasks[i]['warehouse_id'],tasks[i]['signature'],i))
+            ordered=sorted(automatic,key=lambda i:(-tasks[i]['pieces'],tasks[i]['warehouse_id'],tasks[i]['signature'] or '',i))
             orders=[('fee',ordered),('large',ordered),('fee',list(reversed(ordered))),('fee',sorted(automatic))]
             for policy,order in orders:
                 assignment=deepcopy(fixed_by_car)

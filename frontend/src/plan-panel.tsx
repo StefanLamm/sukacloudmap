@@ -125,7 +125,7 @@ export function PlanPanel({day,groupId,demand,notify}:{day:string;groupId?:strin
   useEffect(()=>{
     api<typeof cap>('/planning/capabilities').then(setCap).catch(e=>setError(text(e)));
     loadVersions(0,true).catch(e=>setError(text(e)));
-    api<{items:Job[]}>('/planning/days/'+day+'/jobs'+(groupId?'?group_id='+encodeURIComponent(groupId):'')).then(r=>{
+    api<{items:Job[]}>('/planning/days/'+day+'/jobs?'+(groupId?'group_id='+encodeURIComponent(groupId)+'&':'')+'active_only=true').then(r=>{
       if(alive.current) setJob(current=>current??r.items.find(j=>['QUEUED','RUNNING'].includes(j.status))??null);
     }).catch(e=>setError(text(e)));
   },[]);

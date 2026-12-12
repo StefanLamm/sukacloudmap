@@ -14,7 +14,7 @@ const saved={id:'P',version:1,status:'DRAFT',snapshot_id:'SNAP',snapshot_version
 beforeEach(()=>{call.mockReset();call.mockImplementation(async(path:string,method='GET')=>{
  if(path==='/planning/capabilities')return {road_source:'TEST_GRID',live_calls_enabled:false,max_calls:0};
  if(path.includes('/plans?'))return {items:[saved],total:1,head_version:1};
- if(path.endsWith('/jobs'))return method==='POST'?{id:'J',status:'QUEUED',kind:'MANUAL'}:{items:[]};
+ if(path.split('?')[0].endsWith('/jobs'))return method==='POST'?{id:'J',status:'QUEUED',kind:'MANUAL'}:{items:[]};
  if(path==='/planning/plans/P')return saved;
  if(path==='/planning/jobs/J')return {id:'J',status:'QUEUED',kind:'MANUAL'};
  throw Error('Unhandled '+path);

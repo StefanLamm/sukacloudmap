@@ -12,7 +12,7 @@ from app.master_imports import MAX_FILE
 from app.master_service import receiving_deadline
 from app.models import DemandGroup, DemandImport, InputSnapshot, Store, StoreDay, GroupArrangement, now
 from app.planning_inputs import day_state, encode, freeze, input_context, snapshot_detail, snapshot_meta, configuration, totals
-from app.demand_groups import get_group, group_catalog, group_view, delete_group
+from app.demand_groups import get_group, group_catalog, group_summaries, group_view, delete_group
 from app.planning_schemas import ColumnMapping, CommitDemand, FreezeInput, StoreDayInput, CreateDemandGroup, ManualDemands
 from app.master_schemas import WarehouseDayInput, VehicleDayInput
 
@@ -155,8 +155,7 @@ def set_receiving_deadline(delivery_date: date, store_id: str, payload: StoreDay
 
 @router.get('/days/{delivery_date}/groups')
 def list_groups(delivery_date:date,identity:Identity=Depends(authenticated),db:Session=Depends(database)):
-    rows=db.scalars(select(DemandGroup).where(DemandGroup.delivery_date==delivery_date.isoformat()).order_by(DemandGroup.created_at,DemandGroup.id))
-    return {'items':[group_view(db,r) for r in rows]}
+    return {'items': group_summaries(db, delivery_date.isoformat())}
 
 
 @router.post('/days/{delivery_date}/groups',status_code=201)
@@ -166,7 +165,7 @@ def create_group(delivery_date:date,payload:CreateDemandGroup,identity:Identity=
         raise ApiError(409,'GROUP_NAME_EXISTS','当日已有同名分组，请换一个名称。')
     group=DemandGroup(delivery_date=day,name=payload.name,updated_by=identity.account.id)
     db.add(group);db.flush();event(db,identity.account.id,'DEMAND_GROUP_CREATED',group.id,f'创建{day}需求分组 {group.name}')
-    db.commit();return group_view(db,group)
+    db.commit();return group_view(group)
 
 
 @router.delete('/groups/{group_id}')

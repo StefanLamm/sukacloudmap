@@ -13,7 +13,7 @@ import time
 
 from app.api import ApiError
 from app.coordinates import provider_point
-from app.planning_inputs import content_hash
+from app.planning_content import content_hash
 from app.road_service import DrivingRoad, DRIVING_ENDPOINT, evidence, road_request
 from app.routing_engine import (RoadError, StopSearch, assemble, check_result,
                                 common_fee, evaluate_route, normalize)

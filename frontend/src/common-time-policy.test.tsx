@@ -12,7 +12,7 @@ async function showCommon(reasons:string[]){
  call.mockImplementation(async(path:string)=>{
   if(path==='/planning/capabilities')return {road_source:'TEST_GRID',live_calls_enabled:false,truck_key_configured:false,max_calls:0};
   if(path.includes('/plans?'))return {items:[],total:0,head_version:0};
-  if(path.endsWith('/jobs'))return {items:[]};
+  if(path.split('?')[0].endsWith('/jobs'))return {items:[]};
   if(path==='/planning/examples/MIXED_56')return fixture;
   throw Error('unexpected '+path);
  });

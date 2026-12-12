@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 from sqlalchemy import delete, func, or_, select
 from app.api import ApiError, event
-from app.master_service import catalog, receiving_deadline
+from app.master_service import catalog
 from app.models import (DailyDemand, DemandDay, DemandGroup, DemandImport, GroupArrangement,
-                        InputSnapshot, PlanningJob, PlanVersion, Store, now)
+                        InputSnapshot, PlanningJob, PlanVersion)
 
 
 def get_group(db, group_id, day=None):
@@ -17,32 +17,42 @@ def get_group(db, group_id, day=None):
     return group
 
 
-def group_view(db, group):
-    demands=list(db.scalars(select(DailyDemand).where(DailyDemand.group_id==group.id)))
-    return {'id':group.id,'name':group.name,'delivery_date':group.delivery_date,'revision':group.revision,
-            'task_count':len(demands),'total_pieces':sum(r.pieces for r in demands),
-            'snapshot_count':db.scalar(select(func.count()).select_from(InputSnapshot).where(InputSnapshot.group_id==group.id)),
-            'plan_count':db.scalar(select(func.count()).select_from(PlanVersion).where(PlanVersion.group_id==group.id))}
+def group_view(group, task_count=0, total_pieces=0, snapshot_count=0, plan_count=0):
+    return {'id': group.id, 'name': group.name, 'delivery_date': group.delivery_date,
+            'revision': group.revision, 'task_count': task_count or 0,
+            'total_pieces': int(total_pieces or 0), 'snapshot_count': snapshot_count or 0,
+            'plan_count': plan_count or 0}
+
+
+def group_summaries(db, day):
+    """Aggregate each child table before joining, so version counts cannot multiply demand."""
+    def by_group(model, *metrics):
+        return (select(model.group_id, *metrics)
+                .where(model.delivery_date == day, model.group_id.is_not(None))
+                .group_by(model.group_id).subquery())
+
+    tasks = by_group(DailyDemand, func.count().label('tasks'), func.sum(DailyDemand.pieces).label('pieces'))
+    snapshots = by_group(InputSnapshot, func.count().label('snapshots'))
+    plans = by_group(PlanVersion, func.count().label('plans'))
+    query = (select(DemandGroup, tasks.c.tasks, tasks.c.pieces, snapshots.c.snapshots, plans.c.plans)
+             .outerjoin(tasks, tasks.c.group_id == DemandGroup.id)
+             .outerjoin(snapshots, snapshots.c.group_id == DemandGroup.id)
+             .outerjoin(plans, plans.c.group_id == DemandGroup.id)
+             .where(DemandGroup.delivery_date == day)
+             .order_by(DemandGroup.created_at, DemandGroup.id))
+    return [group_view(*row) for row in db.execute(query)]
 
 
 def group_catalog(db, day, group_id=None, *, infer_regions=True):
-    data=catalog(db,date.fromisoformat(day),infer_regions=infer_regions)
-    if group_id is None:return data
-    get_group(db,group_id,day)
-    overrides={(r.kind,r.entity_id):r for r in db.scalars(select(GroupArrangement).where(GroupArrangement.group_id==group_id))}
-    warehouses={r['id']:r for r in data['warehouses']}
-    stores={r.id:r for r in db.scalars(select(Store))}
-    for kind in ['warehouses','vehicles','stores']:
-        for row in data[kind]:
-            override=overrides.get((kind,row['id']));values=json.loads(override.payload) if override else {}
-            row.update(day_revision=override.revision if override else 0,day_override=bool(override))
-            if kind=='warehouses':row['day_departure_time']=values.get('departure_time',row['departure_time'])
-            elif kind=='vehicles':
-                row['day_warehouse_id']=values.get('warehouse_id',row['warehouse_id'])
-                row['day_warehouse_name']=warehouses[row['day_warehouse_id']]['name']
-                row['day_available']=values.get('available',row['available'])
-            else:row.update(receiving_deadline(stores[row['id']],date.fromisoformat(day),SimpleNamespace(**values) if override else None))
-    return data
+    arrangements = None
+    if group_id is not None:
+        get_group(db, group_id, day)
+        rows = db.scalars(select(GroupArrangement).where(GroupArrangement.group_id == group_id))
+        arrangements = {
+            (r.kind, r.entity_id): SimpleNamespace(**json.loads(r.payload), revision=r.revision)
+            for r in rows
+        }
+    return catalog(db, date.fromisoformat(day), infer_regions=infer_regions, arrangements=arrangements)
 
 
 def delete_group(db, group, actor_id):

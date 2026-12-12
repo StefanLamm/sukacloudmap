@@ -17,7 +17,7 @@ import threading
 import time
 import zlib
 
-from app.planning_inputs import content_hash, encode
+from app.planning_content import content_hash, encode
 
 
 SCHEMA = '''CREATE TABLE IF NOT EXISTS metrics(

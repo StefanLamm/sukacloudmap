@@ -6,7 +6,7 @@ from itertools import permutations
 import time
 
 from app.delivery_modes import allows_common, allows_dedicated, apply_delivery_mode
-from app.planning_inputs import content_hash
+from app.planning_content import content_hash
 
 CENT = Decimal('0.01')
 ENGINE_VERSION = 'suka-joint-1'
@@ -96,11 +96,16 @@ def regional_extra(quote, tasks):
 def line_fee(quote, meters, stops, tasks=()):
     if not stops:
         return '0.00'
+    return price_route(quote, meters, stops, regional_extra(quote, tasks))
+
+
+def price_route(quote, meters, stops, surcharge):
+    """Apply the unrounded preflight surcharge and round the entire line once."""
     if quote['mode'] in ['KM', 'KM_REGION']:
         base = Decimal(str(meters)) / 1000 * Decimal(quote['per_km'])
     else:
         base = Decimal(quote['base_price']) + max(stops - quote['included_stops'], 0) * Decimal(quote['extra_stop_price'])
-    return money(base + regional_extra(quote, tasks))
+    return money(base + surcharge)
 
 
 def quote_signature(quote):
@@ -151,44 +156,70 @@ def delivery_mode_conflict(task, *, dedicated):
         return problem('DELIVERY_MODE_CONFLICT', f"门店 {task['code']} 仅允许{required}。", task_id=task['id'])
 
 
-def evaluate_route(data, vehicle_id, ids, road, control=None):
-    trace=getattr(road,'route_stage_trace',None)
-    if trace is not None:
-        trace.route('CENTRAL_ROAD_REQUEST',{'vehicle_id':vehicle_id,'task_ids':ids},
-                    scope='JOB_EVALUATOR_REQUESTS')
-    tasks, vehicles = data['tasks'], data['vehicles']
-    errors, stops, segments = [], [], []
-    route = {'vehicle_id': vehicle_id, 'task_ids': ids, 'stops': stops, 'segments': segments, 'errors': errors,
-             'meters': 0, 'seconds': 0, 'pieces': 0, 'fee': None, 'road_verified': False}
-    v = vehicles.get(vehicle_id)
+def preflight_route(data, v, route):
+    """Check static restrictions before either evaluator reads the road graph."""
+    tasks = data['tasks']
+    ids, errors = route['task_ids'], route['errors']
+    vehicle_id = route['vehicle_id']
     if v is None:
-        errors.append(problem('UNKNOWN_VEHICLE', '车辆不存在', vehicle_id=vehicle_id)); return route
-    route['plate'] = v.get('plate', vehicle_id); route['warehouse_id'] = v['warehouse_id']
+        errors.append(problem('UNKNOWN_VEHICLE', '车辆不存在', vehicle_id=vehicle_id)); return None
     if not ids:
-        errors.append(problem('EMPTY_ROUTE', '请移除空线路', vehicle_id=vehicle_id)); return route
+        errors.append(problem('EMPTY_ROUTE', '请移除空线路', vehicle_id=vehicle_id)); return None
     if not v['available']:
         errors.append(problem('VEHICLE_UNAVAILABLE', '车辆当日不可用', vehicle_id=vehicle_id))
     if any(i not in tasks for i in ids):
-        errors.append(problem('UNKNOWN_TASK', '线路包含不存在的任务')); return route
+        errors.append(problem('UNKNOWN_TASK', '线路包含不存在的任务')); return None
     selected = [tasks[i] for i in ids]
     route['pieces'] = sum(t['pieces'] for t in selected)
     for task in selected:
-        if conflict := delivery_mode_conflict(task, dedicated=True):
+        if task.get('delivery_mode', 'AUTO') != 'AUTO' and (conflict := delivery_mode_conflict(task, dedicated=True)):
             errors.append(conflict)
-            return route
+            return None
+    if len(set(ids)) != len(ids):
+        errors.append(problem('TASK_COVERAGE', '线路重复配送同一门店'))
     if route['pieces'] > v['max_pieces']:
         errors.append(problem('CAPACITY', '装载件数超过车辆容量', vehicle_id=vehicle_id))
     if any(t['warehouse_id'] != v['warehouse_id'] for t in selected):
         errors.append(problem('WAREHOUSE', '线路门店与车辆必须属于同一个出货仓'))
     if selected[0]['signature'] is None or len({t['signature'] for t in selected}) != 1:
         errors.append(problem('QUOTE_INCOMPATIBLE', '线路必须具有相同的完整计费参数'))
-    if not errors:
-        try:
-            regional_extra(selected[0]['quote'], selected)
-        except RoadError as exc:
-            errors.append(problem(exc.code, exc.message))
     if errors:
+        return None
+    try:
+        return selected, regional_extra(selected[0]['quote'], selected)
+    except RoadError as exc:
+        errors.append(problem(exc.code, exc.message))
+        return None
+
+
+def advance_stop(leave, task, seconds, errors):
+    """Advance an open route by one measured leg, including waiting and unloading."""
+    arrival = leave + timedelta(seconds=seconds)
+    start = max(arrival, datetime.fromisoformat(task['open_at']))
+    departure = start + timedelta(minutes=task['unload_minutes'])
+    if task.get('latest_arrival_at') and arrival > datetime.fromisoformat(task['latest_arrival_at']):
+        errors.append(problem('LATEST_ARRIVAL', '实际到店晚于最晚到店时间', task_id=task['id']))
+    if start > datetime.fromisoformat(task['close_at']):
+        errors.append(problem('BUSINESS_CLOSED', '开始卸货时已经超过经营时间', task_id=task['id']))
+    return arrival, start, departure
+
+
+def evaluate_route(data, vehicle_id, ids, road, control=None):
+    trace=getattr(road,'route_stage_trace',None)
+    if trace is not None:
+        trace.route('CENTRAL_ROAD_REQUEST',{'vehicle_id':vehicle_id,'task_ids':ids},
+                    scope='JOB_EVALUATOR_REQUESTS')
+    errors, stops, segments = [], [], []
+    route = {'vehicle_id': vehicle_id, 'task_ids': ids, 'stops': stops, 'segments': segments, 'errors': errors,
+             'meters': 0, 'seconds': 0, 'pieces': 0, 'fee': None, 'road_verified': False}
+    v = data['vehicles'].get(vehicle_id)
+    if v is not None:
+        route['plate'] = v.get('plate', vehicle_id)
+        route['warehouse_id'] = v['warehouse_id']
+    prepared = preflight_route(data, v, route)
+    if prepared is None:
         return route
+    selected, surcharge = prepared
     current = data['warehouses'][v['warehouse_id']]
     leave = datetime.fromisoformat(current['earliest_departure_at'])
     route['departure_at'] = leave.isoformat()
@@ -202,16 +233,9 @@ def evaluate_route(data, vehicle_id, ids, road, control=None):
         if segment['source'] == 'LIVE' and not segment['verified']:
             errors.append(problem('ROAD_TIME_UNVERIFIED', '尚未验证指定发车时间与完整货车约束', task_id=t['id']))
         try:
-            arrival = leave + timedelta(seconds=segment['seconds'])
-            opens, closes = datetime.fromisoformat(t['open_at']), datetime.fromisoformat(t['close_at'])
-            start = max(arrival, opens)
-            leave = start + timedelta(minutes=t['unload_minutes'])
+            arrival, start, leave = advance_stop(leave, t, segment['seconds'], errors)
         except OverflowError:
             errors.append(problem('TIME_RANGE', '行驶或卸货时长超出可表示的日期范围', task_id=t['id'])); break
-        if t.get('latest_arrival_at') and arrival > datetime.fromisoformat(t['latest_arrival_at']):
-            errors.append(problem('LATEST_ARRIVAL', '实际到店晚于最晚到店时间', task_id=t['id']))
-        if start > closes:
-            errors.append(problem('BUSINESS_CLOSED', '开始卸货时已经超过经营时间', task_id=t['id']))
         stops.append({'task_id': t['id'], 'arrival_at': arrival.isoformat(), 'unload_start_at': start.isoformat(),
                       'departure_at': leave.isoformat(), 'wait_seconds': int((start - arrival).total_seconds()),
                       'unload_minutes': t['unload_minutes'], 'pieces': t['pieces'], 'segment_meters': segment['meters'],
@@ -219,8 +243,8 @@ def evaluate_route(data, vehicle_id, ids, road, control=None):
         route['meters'] += segment['meters']; route['seconds'] += segment['seconds']
         current = t
     if len(segments) == len(ids) and len(stops) == len(ids):
-        route['fee'] = line_fee(selected[0]['quote'], route['meters'], len(ids), selected)
-        route['regional_surcharge'] = money(regional_extra(selected[0]['quote'], selected))
+        route['fee'] = price_route(selected[0]['quote'], route['meters'], len(ids), surcharge)
+        route['regional_surcharge'] = money(surcharge)
         route['road_verified'] = all(s['source'] == 'LIVE' and s['verified'] for s in segments)
         route['arrival_end_at'] = leave.isoformat()
     return route
@@ -251,7 +275,8 @@ def check_result(data, result, control=None):
         for task in ts:
             if conflict := delivery_mode_conflict(task, dedicated=True):
                 issues.append(conflict)
-        if not v['available'] or sum(t['pieces'] for t in ts) > v['max_pieces']:
+        pieces = sum(t['pieces'] for t in ts)
+        if not v['available'] or pieces > v['max_pieces']:
             issues.append(problem('CAR_CONSTRAINT', '车辆可用性或容量冲突'))
         if any(t['warehouse_id'] != v['warehouse_id'] for t in ts) or len({t['signature'] for t in ts}) != 1 or not ts or ts[0]['quote'] is None:
             issues.append(problem('GROUP_CONSTRAINT', '同仓或报价兼容冲突')); continue
@@ -263,15 +288,19 @@ def check_result(data, result, control=None):
         q = ts[0]['quote']
         raw = Decimal(meters) * Decimal(q['per_km']) / Decimal(1000) if q['mode'] in ['KM', 'KM_REGION'] else Decimal(q['base_price']) + Decimal(max(0, len(ts)-q['included_stops'])) * Decimal(q['extra_stop_price'])
         try:
-            raw += regional_extra(q, ts)
+            surcharge = regional_extra(q, ts)
+            raw += surcharge
         except RoadError as exc:
             issues.append(problem(exc.code,exc.message))
             continue
         fee = format(raw.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP), '.2f')
-        if r['fee'] != fee or r['meters'] != meters or r['pieces'] != sum(t['pieces'] for t in ts):
-            issues.append(problem('FEE_PROOF', '线路金额或件数复算不一致'))
+        if (r['fee'] != fee or r['meters'] != meters or r['pieces'] != pieces
+                or r.get('regional_surcharge') != money(surcharge)):
+            issues.append(problem('FEE_PROOF', '线路金额、地区附加费或件数复算不一致'))
         dedicated += Decimal(fee)
         last = datetime.fromisoformat(data['warehouses'][v['warehouse_id']]['earliest_departure_at'])
+        if r.get('departure_at') != last.isoformat() or r.get('seconds') != sum(s['seconds'] for s in r['segments']):
+            issues.append(problem('TIME_PROOF', '线路发车时刻或行驶时长复算不一致'))
         previous_id = v['warehouse_id']
         for t, s, stop in zip(ts, r['segments'], r['stops']):
             if control:
@@ -300,10 +329,18 @@ def check_result(data, result, control=None):
                 issues.append(problem('ROAD_PROFILE', '道路证据与完整车辆参数不一致'))
             arrival = last + timedelta(seconds=s['seconds']); start = max(arrival, datetime.fromisoformat(t['open_at']))
             last = start + timedelta(minutes=t['unload_minutes']); previous_id = t['id']
-            if stop['task_id'] != t['id'] or stop['arrival_at'] != arrival.isoformat() or stop['unload_start_at'] != start.isoformat() or stop['departure_at'] != last.isoformat():
-                issues.append(problem('TIME_PROOF', '逐店时序复算不一致'))
+            if (stop['task_id'] != t['id'] or stop['arrival_at'] != arrival.isoformat()
+                    or stop['unload_start_at'] != start.isoformat() or stop['departure_at'] != last.isoformat()
+                    or stop.get('wait_seconds') != int((start - arrival).total_seconds())
+                    or stop.get('unload_minutes') != t['unload_minutes']):
+                issues.append(problem('TIME_PROOF', '逐店时序复算不一致', task_id=t['id']))
+            if (stop.get('pieces') != t['pieces'] or stop.get('segment_meters') != s['meters']
+                    or stop.get('segment_seconds') != s['seconds']):
+                issues.append(problem('STOP_PROOF', '逐店件数或路段明细复算不一致', task_id=t['id']))
             if start > datetime.fromisoformat(t['close_at']) or (t.get('latest_arrival_at') and arrival > datetime.fromisoformat(t['latest_arrival_at'])):
                 issues.append(problem('TIME_CONSTRAINT', '到店或卸货开始时间冲突', task_id=t['id']))
+        if r.get('arrival_end_at') != last.isoformat():
+            issues.append(problem('TIME_PROOF', '线路结束时刻复算不一致'))
     # Shared delivery prices depend only on quantity and unit price. No store
     # business, unloading, latest-arrival or derived arrival fields are read.
     for row in result['common']:
@@ -314,7 +351,8 @@ def check_result(data, result, control=None):
             issues.append(conflict)
             continue
         expected_common = None if not t or t['common_unit_price'] is None else format((Decimal(t['pieces'])*Decimal(t['common_unit_price'])).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP),'.2f')
-        if not t or row['fee'] != expected_common or row['fee'] is None or row['pieces'] != t['pieces']:
+        if (not t or row['fee'] != expected_common or row['fee'] is None
+                or row['pieces'] != t['pieces'] or row.get('unit_price') != t['common_unit_price']):
             issues.append(problem('COMMON_PRICE', '共配金额或配置无效', task_id=row['task_id']))
         else: common += Decimal(row['fee'])
     for row in result['unassigned']: seen[row['task_id']] += 1
