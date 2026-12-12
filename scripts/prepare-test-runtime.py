@@ -1,4 +1,5 @@
 """Prepare a stopped test snapshot without changing stable code or business data."""
+import argparse
 import hashlib
 import fcntl
 import errno
@@ -146,7 +147,7 @@ def write_test_config(target, stable_config):
 
 def check_existing_runtime(target):
     """Run before copying source/config so an old lock cannot be overwritten first."""
-    for relative in ('data', 'data/reference-graph.db', '.env', '.venv', 'frontend', 'frontend/dist', 'requirements.lock', 'source-manifest.json'):
+    for relative in ('data', 'data/external-test', 'data/external-test/settings.json', 'data/reference-graph.db', '.env', '.venv', 'frontend', 'frontend/dist', 'requirements.lock', 'source-manifest.json'):
         path = target / relative
         if path.resolve() != path or path.is_symlink():
             raise RuntimeError('测试运行目录不能通过链接共用稳定版文件。')
@@ -162,9 +163,23 @@ def check_existing_runtime(target):
             raise RuntimeError('依赖锁已变化，请准备新的独立Python依赖后重试。')
 
 
-def _prepare():
+def _prepare(*, committed_only=False):
     if subprocess.check_output(['git', 'branch', '--show-current'], cwd=ROOT, text=True).strip() != 'test':
         raise RuntimeError('仅允许在 test 分支准备测试版本。')
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    blobs = {}
+    if committed_only:
+        if subprocess.check_output(['git', 'status', '--porcelain', '-uno'], cwd=ROOT):
+            raise RuntimeError('仅提交模式要求已跟踪文件无暂存或未暂存修改。')
+        tree = subprocess.check_output(['git', 'ls-tree', '-r', '-z', commit], cwd=ROOT)
+        for entry in tree.decode().split('\0'):
+            if entry:
+                meta, name = entry.split('\t', 1)
+                blobs[name] = meta.split()[2]
+        files = blobs.keys()
+    else:
+        listing = ['git', 'ls-files', '-c', '-o', '--exclude-standard', '-z']
+        files = subprocess.check_output(listing, cwd=ROOT).decode().split('\0')
     roots = runtime_roots(ROOT)
     if roots is None:
         raise RuntimeError('请先冻结并登记稳定版独立运行目录。')
@@ -207,11 +222,12 @@ def _prepare():
     graph_initialized = initialize_reference_graph(
         file_settings(stable / '.env').amap_reference_graph_path,
         target / 'data/reference-graph.db')
-    files = subprocess.check_output(['git', 'ls-files', '-c', '-o', '--exclude-standard', '-z'], cwd=ROOT).decode().split('\0')
     hashes = {}
     for name in filter(None, files):
         path = ROOT / name
         if not path.is_file():
+            if committed_only:
+                raise RuntimeError('已提交的源码文件不可用：' + name)
             continue
         if path.is_symlink() or name.startswith(('data/', '.env', '.venv/', '.cache/')):
             if name == '.env.example':
@@ -221,8 +237,19 @@ def _prepare():
         if destination.resolve() != destination or destination.is_symlink():
             raise RuntimeError('快照代码不能使用链接。')
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, destination)
-        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if committed_only:
+            # Check the same bytes we install, even if a concurrent edit followed git status.
+            content = path.read_bytes()
+            digest = hashlib.new('sha1' if len(commit) == 40 else 'sha256')
+            digest.update(f'blob {len(content)}\0'.encode())
+            digest.update(content)
+            if digest.hexdigest() != blobs[name]:
+                raise RuntimeError('源码与提交不一致：' + name)
+            destination.write_bytes(content)
+            shutil.copystat(path, destination)
+        else:
+            shutil.copy2(path, destination)
+        hashes[name] = hashlib.sha256(destination.read_bytes()).hexdigest()
     previous = target / 'source-manifest.json'
     if previous.exists():
         for name in json.loads(previous.read_text()).get('files', {}):
@@ -239,25 +266,31 @@ def _prepare():
     shutil.copy2(ROOT / '.cache/cloudflared', target / '.cache/cloudflared')
     external = target / 'data/external-test'
     external.mkdir(mode=0o700, exist_ok=True)
-    shutil.copy2(stable / 'data/external-test/settings.json', external / 'settings.json')
-    private_json(previous, {'branch': 'test', 'base_commit': subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(), 'files': hashes})
-    private_json(ROOT / 'data/runtime-isolation.json', {'stable_root': str(stable), 'test_root': str(target)})
+    if not (external / 'settings.json').exists():
+        shutil.copy2(stable / 'data/external-test/settings.json', external / 'settings.json')
+    private_json(previous, {'branch': 'test', 'base_commit': commit, 'files': hashes})
+    if 'test_root' not in roots:
+        registry = ROOT / 'data/runtime-isolation.json'
+        private_json(registry, {**json.loads(registry.read_text()), 'test_root': str(target)})
     print(json.dumps({'status': 'PREPARED', 'test_root': str(target), 'database_initialized': initialized,
                       'reference_graph_initialized': graph_initialized, 'source_files': len(hashes)}, ensure_ascii=False))
 
 
-def prepare():
+def prepare(*, committed_only=False):
     # Use the service manager's lock: start/stop cannot race a snapshot update.
     folder = ROOT / 'data/managed-services'
     folder.mkdir(parents=True, mode=0o700, exist_ok=True)
     with (folder / 'manager.lock').open('a') as lock:
         os.chmod(lock.name, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        _prepare()
+        _prepare(committed_only=committed_only)
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--committed-only', action='store_true', help='仅复制当前提交的源码，要求已跟踪文件干净')
+    args = parser.parse_args()
     try:
-        prepare()
+        prepare(committed_only=args.committed_only)
     except RuntimeError as exc:
         raise SystemExit(str(exc))

@@ -29,3 +29,14 @@ it('省市区筛选兼容旧城市简称，批改仅提交勾选字段和修订�
  fireEvent.click(within(dialog).getByRole('checkbox',{name:'修改卸货时长（分钟）'}));fireEvent.change(within(dialog).getByLabelText('批量卸货时长（分钟）'),{target:{value:'30'}});fireEvent.click(within(dialog).getByRole('button',{name:'保存批量修改'}));
  await waitFor(()=>expect(mock.api).toHaveBeenCalledWith('/master-data/stores/bulk-update','POST',{items:[{id:'S1',expected_revision:1}],changes:{warehouse_id:'W2',unload_minutes:30}}));
 });
+it('门店批量修改可单独更改配送方式并保留报价',async()=>{
+ render(<MasterDataPage kind="stores" notify={()=>{}}/>);
+ fireEvent.click(await screen.findByRole('checkbox',{name:'选择S1'}));
+ fireEvent.click(screen.getByRole('button',{name:'批量修改'}));
+ fireEvent.click(screen.getByRole('checkbox',{name:'修改配送方式'}));
+ const mode=screen.getByLabelText('批量配送方式') as HTMLSelectElement;
+ expect(mode.value).toBe('AUTO');
+ fireEvent.change(mode,{target:{value:'COMMON_ONLY'}});
+ fireEvent.click(screen.getByRole('button',{name:'保存批量修改'}));
+ await waitFor(()=>expect(mock.api).toHaveBeenCalledWith('/master-data/stores/bulk-update','POST',{items:[{id:'S1',expected_revision:1}],changes:{delivery_mode:'COMMON_ONLY'}}));
+});

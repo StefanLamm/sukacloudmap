@@ -14,6 +14,7 @@ from defusedxml.ElementTree import fromstring
 from sqlalchemy import select
 
 from app.api import ApiError, event
+from app.delivery_modes import DELIVERY_MODE_LABELS
 from app.master_schemas import BEIJING, today
 from app.master_service import MODELS, existing_values, normalize, references, save_entity
 from app.location_tasks import enqueue_location
@@ -26,7 +27,7 @@ COLUMNS = {
     "warehouses": [("code", "仓库编号"), ("name", "仓库名称"), *LOCATION, ("departure_time", "最早发车时间")],
     "stores": [("code", "门店编号"), ("name", "门店名称"), ("province", "省份"), ("city", "城市"), ("district", "区县"), ("region_code", "行政区编码"), *LOCATION, ("warehouse_code", "出货仓编号"),
                ("business_open", "营业开始"), ("business_close", "营业结束"), ("close_day_offset", "闭店跨日天数"), ("unload_minutes", "卸货分钟数"),
-               ("quote_code", "专车报价编号"), ("common_unit_price", "共配每件单价")],
+               ("quote_code", "专车报价编号"), ("common_unit_price", "共配每件单价"), ("delivery_mode", "配送方式")],
     "vehicles": [("plate", "车牌"), ("warehouse_code", "归属仓编号"), ("max_pieces", "最大件数"), ("available", "默认可用"),
                  ("size", "车型大小"), ("cartype", "车辆类型"), ("plate_color", "车牌颜色"), ("length_m", "车长米"), ("width_m", "车宽米"),
                  ("height_m", "车高米"), ("rated_load_t", "核定载重吨"), ("full_gross_t", "满载总重吨"), ("axles", "轴数")],
@@ -61,6 +62,7 @@ def template(kind):
         ws.column_dimensions[cell.column_letter].number_format = "@"
         options = {"crs": '"GCJ02,WGS84,BD09"', "mode": '"按公里,起送加串店,按公里加特殊地区,起送串店加特殊地区"', "available": '"是,否"',
                    'size': '"微型,轻型,中型,重型"', 'cartype': '"普通货车,纯电动货车,插电混动货车"',
+                   "delivery_mode": '"' + ",".join(DELIVERY_MODE_LABELS.values()) + '"',
                    "close_day_offset": '"0,1"', "plate_color": '"蓝牌,黄牌,绿牌,黄绿牌,白牌,黑牌,其他"'}.get(key)
         if options:
             validation = DataValidation(type="list", formula1=options, allow_blank=key not in REQUIRED[kind], showDropDown=False, errorStyle='stop')
@@ -86,6 +88,8 @@ def template(kind):
         "最大件数只限制件数；长度米、重量吨、轴数个分别维护。基础资料导入不改变已经单独设置的当日车辆安排。",
         "不接受公式或外链单元格。文件不超过5MiB，数据行不超过10000；这是导入批次的技术保护，非业务门店上限。",
     ]
+    if kind == "stores":
+        instructions.insert(4, "配送方式留空或缺列时，已有门店保留原设置，新门店默认为专车+共配。专车配送和共配仅使用所选方式，专车+共配会按整单费用择优。")
     for text in instructions:
         guide.append([text])
     guide.column_dimensions["A"].width = 110
@@ -153,6 +157,9 @@ def convert(key, value):
         return value.replace(tzinfo=BEIJING).isoformat()
     if key == "effective_from" and isinstance(value, (date, datetime)):
         return value.date().isoformat() if isinstance(value, datetime) else value.isoformat()
+    if key == "delivery_mode":
+        text = str(value).strip()
+        return next((mode for mode, label in DELIVERY_MODE_LABELS.items() if label == text), text or None)
     if key == "mode":
         return {"按公里": "KM", "起送加串店": "BASE_STOPS", "按公里加特殊地区": "KM_REGION", "起送串店加特殊地区": "BASE_STOPS_REGION"}.get(str(value).strip(), str(value).strip())
     if key == "region_surcharge":
@@ -241,6 +248,8 @@ def preview_import(db, kind, content, filename, actor_id):
                     row_errors.append({"row": row_number, "field": labels["warehouse_code"], "message": "仓库编号不存在，请先维护仓库"})
             if kind == "stores":
                 prior = existing.get(values.get("code"))
+                if values.get("delivery_mode") is None:
+                    values["delivery_mode"] = prior.delivery_mode if prior else "AUTO"
                 if prior:
                     for region_field in ["province","district","region_code"]:
                         if region_field not in mapped:values[region_field]=getattr(prior,region_field)

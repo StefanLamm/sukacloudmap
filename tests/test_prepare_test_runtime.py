@@ -289,3 +289,50 @@ def test_failed_process_query_cannot_rewrite_snapshot(tmp_path, monkeypatch, ret
     with pytest.raises(RuntimeError, match='无法核实测试进程已停止'):
         helper.prepare()
     assert not target.exists()
+
+
+def test_preserves_registry_and_independent_tunnel_settings(tmp_path, monkeypatch):
+    helper = module()
+    root, stable, target, _ = workspace(tmp_path, monkeypatch, helper)
+    registry = root / 'data/runtime-isolation.json'
+    records = {'stable_root': str(stable), 'qa_runtimes': {'qa': {'root': 'fixture'}}, 'other': [1]}
+    registry.write_text(json.dumps(records))
+    helper.prepare()
+    assert json.loads(registry.read_text()) == {**records, 'test_root': str(target)}
+    before = registry.stat().st_ino
+    settings = target / 'data/external-test/settings.json'
+    assert settings.read_bytes() == (stable / 'data/external-test/settings.json').read_bytes()
+    settings.write_text('{"edge_discovery":"system"}')
+    helper.prepare()
+    assert registry.stat().st_ino == before
+    assert settings.read_text() == '{"edge_discovery":"system"}'
+
+
+def test_committed_only_ignores_untracked_and_rejects_dirty_tree(tmp_path, monkeypatch):
+    helper = module()
+    check_output = helper.subprocess.check_output
+    root, _, target, _ = workspace(tmp_path, monkeypatch, helper)
+    monkeypatch.setattr(helper.subprocess, 'check_output', check_output)
+
+    def git(*args):
+        check_output(['git', *args], cwd=root)
+
+    git('init', '-b', 'test')
+    git('add', 'requirements.lock', 'sample.py')
+    git('-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-m', 'fixture')
+    (root / 'sample 2.py').write_text('untracked')
+    helper.prepare(committed_only=True)
+    assert (target / 'sample.py').read_text() == 'source = 1\n'
+    assert not (target / 'sample 2.py').exists()
+    (root / 'sample.py').write_text('changed')
+    for staged in (False, True):
+        if staged:
+            git('add', 'sample.py')
+        with pytest.raises(RuntimeError, match='已跟踪文件'):
+            helper.prepare(committed_only=True)
+        assert (target / 'sample.py').read_text() == 'source = 1\n'
+    git('restore', '--staged', 'sample.py')
+    git('update-index', '--assume-unchanged', 'sample.py')
+    with pytest.raises(RuntimeError, match='源码与提交不一致'):
+        helper.prepare(committed_only=True)
+    assert (target / 'sample.py').read_text() == 'source = 1\n'

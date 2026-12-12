@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from app.api import ApiError, Identity, authenticated, database, event
 from app.database import start_write
 from app.master_imports import MAX_FILE, commit_import, preview_import, template
+from app.delivery_modes import DELIVERY_MODE_LABELS
 from app.master_schemas import CompatibilityInput, MasterBatchSelection, MasterSelection, StoreBulkUpdate, VehicleDayInput, WarehouseDayInput, today
 from app.master_deletions import delete_entities, selected_entities
 from app.location_tasks import enqueue_location
@@ -72,6 +73,7 @@ def export_stores(payload:MasterBatchSelection,identity:Identity=Depends(authent
     wb=load_workbook(BytesIO(template('stores')));ws=wb['数据']
     for entity in rows:
         row={**values[entity.id],'warehouse_code':warehouse_codes[entity.warehouse_id],'quote_code':quote_codes.get(entity.dedicated_quote_id)}
+        row["delivery_mode"] = DELIVERY_MODE_LABELS[entity.delivery_mode]
         for index,(field,_) in enumerate(COLUMNS['stores'],1):
             cell=ws.cell(ws.max_row if index>1 else ws.max_row+1,index,row.get(field))
             # Text cells must remain text even when user data begins with '='.

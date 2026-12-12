@@ -151,6 +151,11 @@ class Store(Base):
     close_day_offset: Mapped[int] = mapped_column(Integer, default=0)
     unload_minutes: Mapped[int] = mapped_column(Integer)
     latest_arrival_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    delivery_mode: Mapped[str] = mapped_column(
+        String(16), CheckConstraint("delivery_mode IN ('AUTO', 'DEDICATED_ONLY', 'COMMON_ONLY')",
+                                    name="ck_stores_delivery_mode"),
+        default="AUTO", server_default="AUTO",
+    )
     dedicated_quote_id: Mapped[str | None] = mapped_column(ForeignKey("quotes.id"), nullable=True)
     common_unit_price: Mapped[str | None] = mapped_column(String(32), nullable=True)
     revision: Mapped[int] = mapped_column(Integer, default=1)

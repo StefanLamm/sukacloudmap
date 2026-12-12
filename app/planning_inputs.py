@@ -7,9 +7,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import load_only
 
 from app.api import ApiError, event, stamp
+from app.delivery_modes import configuration_warnings
 from app.master_schemas import BEIJING
 from app.demand_groups import get_group, group_catalog
-from app.models import DailyDemand, DemandDay, DemandImport, InputSnapshot
+from app.models import DailyDemand, DemandDay, DemandImport, InputSnapshot, Store
 from app.regions import REGION_FIELDS
 
 SCHEMA_VERSION = 1
@@ -23,12 +24,31 @@ def content_hash(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
+def _fingerprint_rows(rows):
+    # Before delivery preferences existed, every store allowed both methods.
+    # Keep that fingerprint for AUTO without changing the frozen/audited bytes.
+    return [
+        {k: v for k, v in row.items() if k != 'delivery_mode'}
+        if row.get('delivery_mode') == 'AUTO' else row
+        for row in rows
+    ]
+
+
+def snapshot_delivery_modes_current(db, body):
+    """Manual drafts may keep old prices, but must respect current store restrictions."""
+    stores = body['stores']
+    current = dict(db.execute(select(Store.id, Store.delivery_mode).where(
+        Store.id.in_([s['id'] for s in stores]))).all())
+    return all(current.get(s['id']) == s.get('delivery_mode', 'AUTO') for s in stores)
+
+
 def configuration(db, day, group_id=None, *, infer_regions=True):
     data = group_catalog(db, day, group_id, infer_regions=infer_regions)
     source = {'master_revision': data['master_revision']}
     for kind in ['warehouses', 'vehicles', 'stores']:
         source[kind] = sorted([[row['id'], row['day_revision']] for row in data[kind]])
-    return {'data': data, 'hash': content_hash(data), 'stamp': source}
+    comparable = {**data, 'stores': _fingerprint_rows(data['stores'])}
+    return {'data': data, 'hash': content_hash(comparable), 'stamp': source}
 
 
 def demand_rows(db, day, data, group_id=None):
@@ -45,7 +65,7 @@ def demand_rows(db, day, data, group_id=None):
                      'import_warehouse_id': demand.warehouse_id, 'pieces': demand.pieces, 'source_rows': sources,
                      'import_id': demand.import_id, 'common_unit_price': store['common_unit_price'],
                      'dedicated_quote_available': store['dedicated_quote_available'], 'common_available': store['common_available'],
-                     'configuration_warnings': store['dedicated_config_missing'] + ([] if store['common_available'] else ['未配置共配单价']),
+                     'delivery_mode': store['delivery_mode'], 'configuration_warnings': configuration_warnings(store),
                      'latest_arrival_at': store['latest_arrival_at'], 'latest_arrival_source': store['latest_arrival_source'],
                      'business_close_at': store['business_close_at'], 'day_revision': store['day_revision']})
     return sorted(rows, key=lambda r: r['store_code'])
@@ -69,7 +89,7 @@ def input_context(db, day, config=None, group_id=None):
     rows = demand_rows(db, day, config['data'], group_id)
     revision = state.revision if state else 0
     fingerprint = content_hash({'schema_version': SCHEMA_VERSION, 'delivery_date': day, 'configuration_hash': config['hash'],
-                                'demand_revision': revision, 'demands': rows, **({'group_id': group_id} if group_id else {})})
+                                'demand_revision': revision, 'demands': _fingerprint_rows(rows), **({'group_id': group_id} if group_id else {})})
     batch = db.scalar(select(DemandImport).options(load_only(DemandImport.id,DemandImport.file_name,DemandImport.file_hash,DemandImport.result,DemandImport.mapping)).where(DemandImport.id==state.latest_import_id)) if state else None
     result = json.loads(batch.result) if batch and batch.result else {}
     provenance = {'id': batch.id, 'file_name': batch.file_name, 'file_hash': batch.file_hash,
@@ -106,10 +126,12 @@ def _plain_quotes(body):
                for quote in (*used, *body['quotes']))
 
 
-def _without_cache_regions(body):
-    projection = {key: value for key, value in body.items() if key != 'configuration_hash'}
-    projection['stores'] = [{key: value for key, value in row.items() if key not in REGION_FIELDS}
-                            for row in body['stores']]
+def _comparable_body(body, *, ignore_cache_regions=False):
+    projection = {**body, 'stores': _fingerprint_rows(body['stores']), 'tasks': _fingerprint_rows(body['tasks'])}
+    if ignore_cache_regions:
+        projection.pop('configuration_hash', None)
+        projection['stores'] = [{k: v for k, v in row.items() if k not in REGION_FIELDS}
+                                for row in projection['stores']]
     return projection
 
 
@@ -125,7 +147,7 @@ def snapshot_input_is_current(db, snapshot, context, *, body=None):
             or body.get('source_stamp') != context['configuration']['stamp'] or not _plain_quotes(body)):
         return False
     current = frozen_body(snapshot.delivery_date, context)
-    if not _plain_quotes(current) or _without_cache_regions(body) != _without_cache_regions(current):
+    if not _plain_quotes(current) or _comparable_body(body, ignore_cache_regions=True) != _comparable_body(current, ignore_cache_regions=True):
         return False
     # Require the exact full persisted catalog. This also rejects changes to
     # unrelated rows and legacy snapshots with a different inferred tree.
@@ -135,7 +157,7 @@ def snapshot_input_is_current(db, snapshot, context, *, body=None):
                                                               group_id=snapshot.group_id)
     persisted = context['_persisted_region_context']
     return (snapshot.input_fingerprint == persisted['fingerprint']
-            and body == frozen_body(snapshot.delivery_date, persisted))
+            and _comparable_body(body) == _comparable_body(frozen_body(snapshot.delivery_date, persisted)))
 
 
 def changed_reasons(db, snapshot, context, body):

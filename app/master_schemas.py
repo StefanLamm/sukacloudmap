@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 import re
 
 from pydantic import Field, StrictBool, StrictInt, field_validator, model_validator
+from app.delivery_modes import DeliveryMode
 from app.schemas import Input
 
 Money = Annotated[Decimal, Field(ge=0, max_digits=18, decimal_places=6)]
@@ -101,6 +102,7 @@ class StoreInput(Location):
     close_day_offset: Annotated[StrictInt, Field(ge=0, le=1)] = 0
     unload_minutes: Annotated[StrictInt, Field(ge=0, le=1_000_000_000)]
     latest_arrival_at: datetime | None = None
+    delivery_mode: DeliveryMode = "AUTO"
     dedicated_quote_id: str | None = Field(default=None, max_length=36)
     common_unit_price: Money | None = None
 
@@ -213,7 +215,7 @@ class StoreBulkUpdate(MasterBatchSelection):
     @field_validator('changes')
     @classmethod
     def allowed_changes(cls,value):
-        allowed={'warehouse_id','business_open','business_close','close_day_offset','unload_minutes','dedicated_quote_id','common_unit_price'}
+        allowed={'warehouse_id','business_open','business_close','close_day_offset','unload_minutes','delivery_mode','dedicated_quote_id','common_unit_price'}
         if set(value)-allowed:raise ValueError('批量修改包含不支持的字段')
         return value
 

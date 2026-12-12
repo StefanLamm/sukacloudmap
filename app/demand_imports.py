@@ -14,6 +14,7 @@ from openpyxl.utils.datetime import from_excel, CALENDAR_MAC_1904, CALENDAR_WIND
 from sqlalchemy import delete, select
 
 from app.api import ApiError, event, stamp
+from app.delivery_modes import configuration_warnings
 from app.master_imports import MAX_ROWS, read_sheet
 from app.models import DailyDemand, DemandDay, DemandImport, now
 from app.demand_groups import get_group
@@ -257,7 +258,8 @@ def preview(db, batch, mapping):
         if store['id'] not in aggregated:
             aggregated[store['id']] = {'store_id': store['id'], 'store_code': store['code'], 'store_name': store['name'],
                                         'warehouse_id': store['warehouse_id'], 'warehouse_name': warehouse_map[store['warehouse_id']]['name'],
-                                        'pieces': 0, 'source_rows': [], 'configuration_warnings': store['dedicated_config_missing'] + ([] if store['common_available'] else ['未配置共配单价'])}
+                                        'pieces': 0, 'source_rows': [], 'delivery_mode': store['delivery_mode'],
+                                        'configuration_warnings': configuration_warnings(store)}
         aggregate = aggregated[store['id']]; aggregate['pieces'] += quantity; aggregate['source_rows'].append(source)
     if not document['rows']:
         errors.append({'row': 2, 'field': '整批', 'message': '文件没有数据行，不能替换当日需求'})

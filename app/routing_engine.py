@@ -5,6 +5,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from itertools import permutations
 import time
 
+from app.delivery_modes import allows_common, allows_dedicated, apply_delivery_mode
 from app.planning_inputs import content_hash
 
 CENT = Decimal('0.01')
@@ -121,6 +122,7 @@ def normalize(body):
         for row in body['tasks']:
             s = stores[row['store_id']]
             tasks.append({**s, **row, 'id': row['store_id'], 'name': s['name'], 'code': s['code'],
+                          'delivery_mode': s.get('delivery_mode', row.get('delivery_mode', 'AUTO')),
                           'quote': s['dedicated_quote_version'], 'open_at': s['business_open_at'],
                           'close_at': s['business_close_at']})
         vehicles = [{**v, 'warehouse_id': v['day_warehouse_id'], 'available': v['day_available']} for v in body['vehicles']]
@@ -131,6 +133,7 @@ def normalize(body):
                   'close_at': t.get('close_at', t.get('business_close_at'))} for t in body['tasks']]
         vehicles = body['vehicles']
     for t in tasks:
+        apply_delivery_mode(t)
         t['signature'] = quote_signature(t['quote']) if t['quote'] else None
     return {'delivery_date': body['delivery_date'], 'source':body.get('source','FROZEN'), 'tasks': {t['id']: t for t in tasks},
             'vehicles': {v['id']: v for v in vehicles}, 'warehouses': {w['id']: w for w in body['warehouses']}}
@@ -138,6 +141,14 @@ def normalize(body):
 
 def problem(code, message, **refs):
     return {'code': code, 'message': message, **refs}
+
+
+def delivery_mode_conflict(task, *, dedicated):
+    mode = task.get('delivery_mode', 'AUTO')
+    allowed = allows_dedicated(mode) if dedicated else allows_common(mode)
+    if not allowed:
+        required = '共配' if dedicated else '专车配送'
+        return problem('DELIVERY_MODE_CONFLICT', f"门店 {task['code']} 仅允许{required}。", task_id=task['id'])
 
 
 def evaluate_route(data, vehicle_id, ids, road, control=None):
@@ -161,6 +172,10 @@ def evaluate_route(data, vehicle_id, ids, road, control=None):
         errors.append(problem('UNKNOWN_TASK', '线路包含不存在的任务')); return route
     selected = [tasks[i] for i in ids]
     route['pieces'] = sum(t['pieces'] for t in selected)
+    for task in selected:
+        if conflict := delivery_mode_conflict(task, dedicated=True):
+            errors.append(conflict)
+            return route
     if route['pieces'] > v['max_pieces']:
         errors.append(problem('CAPACITY', '装载件数超过车辆容量', vehicle_id=vehicle_id))
     if any(t['warehouse_id'] != v['warehouse_id'] for t in selected):
@@ -233,6 +248,9 @@ def check_result(data, result, control=None):
         v = data['vehicles'].get(r['vehicle_id'])
         ts = [data['tasks'].get(i) for i in r['task_ids']]
         if not v or any(t is None for t in ts): issues.append(problem('REFERENCE', '线路引用无效')); continue
+        for task in ts:
+            if conflict := delivery_mode_conflict(task, dedicated=True):
+                issues.append(conflict)
         if not v['available'] or sum(t['pieces'] for t in ts) > v['max_pieces']:
             issues.append(problem('CAR_CONSTRAINT', '车辆可用性或容量冲突'))
         if any(t['warehouse_id'] != v['warehouse_id'] for t in ts) or len({t['signature'] for t in ts}) != 1 or not ts or ts[0]['quote'] is None:
@@ -292,6 +310,9 @@ def check_result(data, result, control=None):
         if control:
             control()
         seen[row['task_id']] += 1; t = data['tasks'].get(row['task_id'])
+        if t and (conflict := delivery_mode_conflict(t, dedicated=False)):
+            issues.append(conflict)
+            continue
         expected_common = None if not t or t['common_unit_price'] is None else format((Decimal(t['pieces'])*Decimal(t['common_unit_price'])).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP),'.2f')
         if not t or row['fee'] != expected_common or row['fee'] is None or row['pieces'] != t['pieces']:
             issues.append(problem('COMMON_PRICE', '共配金额或配置无效', task_id=row['task_id']))
@@ -308,14 +329,31 @@ def check_result(data, result, control=None):
             'dedicated_fee': money(dedicated), 'common_fee': money(common), 'total_fee': total}
 
 
+def _common_reason(task, reason):
+    if task.get('delivery_mode') == 'COMMON_ONLY':
+        return '门店指定共配'
+    if reason:
+        return '选择共配（不校验到店时间）；专车候选说明：' + reason
+    return '联合分配选择共配'
+
+
+def _unassigned_reason(task):
+    if task.get('delivery_mode') == 'DEDICATED_ONLY':
+        return '门店仅允许专车配送，尚未分配可行的专车线路'
+    if task.get('delivery_mode') == 'COMMON_ONLY':
+        return '门店仅允许共配，尚未安排共配'
+    return '无可用且通过校验的专车，也未配置共配单价'
+
+
 def assemble(data, routes, common_ids, unassigned_ids, reasons=None):
     reasons = reasons or {}
     common = [{'task_id': i, 'pieces': data['tasks'][i]['pieces'], 'unit_price': data['tasks'][i]['common_unit_price'],
                'fee': common_fee(data['tasks'][i]['pieces'], data['tasks'][i]['common_unit_price']),
-               'reason': ('选择共配（不校验到店时间）；专车候选说明：'+reasons[i]) if i in reasons else '联合分配选择共配',
+               'reason': _common_reason(data['tasks'][i], reasons.get(i)),
                'dedicated_reference_note': reasons.get(i), 'arrival_time_required': False,
                'arrival_at': None, 'time_policy': 'NOT_REQUIRED'} for i in sorted(common_ids)]
-    unassigned = [{'task_id': i, 'pieces': data['tasks'][i]['pieces'], 'reason': reasons.get(i, '无可用且通过校验的专车，也未配置共配单价')} for i in sorted(unassigned_ids)]
+    unassigned = [{'task_id': i, 'pieces': data['tasks'][i]['pieces'],
+                   'reason': reasons.get(i) or _unassigned_reason(data['tasks'][i])} for i in sorted(unassigned_ids)]
     result = {'routes': routes, 'common': common, 'unassigned': unassigned,
               'total_fee': money(sum(Decimal(r['fee'] or '0') for r in routes) + sum(Decimal(r['fee'] or '0') for r in common)),
               'engine_version': ENGINE_VERSION, 'common_time_policy': 'NOT_REQUIRED'}

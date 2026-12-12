@@ -192,3 +192,20 @@ it.each(['warehouses','stores','vehicles','quotes'] as MasterKind[])('%s全选�
  const sent=call.mock.calls.find(c=>String(c[0]).endsWith('/bulk-delete'));
  expect(sent?.[2].items).toHaveLength(23);expect(new Set(sent?.[2].items.map((item:{id:string})=>item.id))).toEqual(new Set(['H00',...matching.map(r=>r.id)]));
 });
+it.each(['new','edit'])('门店 %s 配送方式回显并保存，切换时保留报价',async mode=>{
+  Object.assign(data.stores[0],{warehouse_id:'W1',delivery_mode:'COMMON_ONLY',dedicated_quote_id:'Q1',common_unit_price:'2'});
+  const original=call.getMockImplementation()!;
+  call.mockImplementation(async(path:string,method='GET',body?:unknown)=>path.startsWith('/stores')?{}:original(path,method,body));
+  render(<MasterDataPage kind="stores" notify={()=>{}}/>);
+  const row=(await screen.findByRole('checkbox',{name:'选择S1'})).closest('tr')!;
+  expect(within(row).getByText('共配')).toBeTruthy();
+  fireEvent.click(mode==='new'?screen.getByRole('button',{name:'新增门店'}):within(row).getByRole('button',{name:'编辑'}));
+  const form=within(screen.getByRole('dialog'));
+  const select=form.getByLabelText(/配送方式/) as HTMLSelectElement;
+  expect(select.value).toBe(mode==='new'?'AUTO':'COMMON_ONLY');
+  expect(Array.from(select.options,o=>o.text)).toEqual(['专车配送','共配','专车+共配']);
+  if(mode==='new')return;
+  fireEvent.change(select,{target:{value:'DEDICATED_ONLY'}});
+  fireEvent.click(form.getByRole('button',{name:'保存资料'}));
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('/stores/S1','PATCH',expect.objectContaining({delivery_mode:'DEDICATED_ONLY',dedicated_quote_id:'Q1',common_unit_price:'2'})));
+});

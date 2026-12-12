@@ -2,6 +2,7 @@ from io import BytesIO
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from app.delivery_modes import DELIVERY_MODE_LABELS
 from app.routing_engine import normalize
 
 
@@ -38,7 +39,10 @@ def export_xlsx(plan):
     for mode,key in [('共配','common'),('未分配','unassigned')]:
         for row in result[key]:
             t=data['tasks'][row['task_id']];allocation.append([t['id'],t['code'],t['name'],t['pieces'],mode,'','','','','',''])
-    sheet('逐店分配',['任务ID','门店编号','门店名称','件数','方式','车辆ID','顺序','预计到店','预计开始卸货','预计离店','等待秒数'],allocation)
+    for row in allocation:
+        task = data['tasks'].get(row[0])
+        row.append(DELIVERY_MODE_LABELS[task['delivery_mode']] if task else '')
+    sheet('逐店分配',['任务ID','门店编号','门店名称','件数','方式','车辆ID','顺序','预计到店','预计开始卸货','预计离店','等待秒数','门店配送方式'],allocation)
     sheet('共配与费用',['任务ID','门店编号','门店名称','件数','每件价（元）','小计（元）','原因'],[
         [r['task_id'],data['tasks'][r['task_id']]['code'],data['tasks'][r['task_id']]['name'],r['pieces'],r['unit_price'],r['fee'],r['reason']] for r in result['common']])
     sheet('异常',['类型','任务或车辆','原因'],[[e['code'],e.get('task_id',e.get('vehicle_id','')),e['message']] for e in result['check']['issues']]+[['未分配',r['task_id'],r['reason']] for r in result['unassigned']])

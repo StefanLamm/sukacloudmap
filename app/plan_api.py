@@ -12,10 +12,11 @@ from app.models import InputSnapshot, PlanningJob, PlanVersion
 from app.plan_export import export_xlsx
 from app.plan_service import (append_version, default_wall_wait_policy, detail, expect_head,
                               job_view, meta, planning_wall_budget_seconds, verified_body)
-from app.planning_inputs import encode, input_context, snapshot_input_is_current
+from app.planning_inputs import encode, input_context, snapshot_delivery_modes_current, snapshot_input_is_current
 from app.road_service import FixtureRoad, load_fixture
 from app.auto_dedicated import allocate_dedicated
-from app.routing_engine import check_result, compare_manual, normalize, optimize, optimize_manual, recalculate
+from app.routing_engine import (check_result, compare_manual, delivery_mode_conflict,
+                                normalize, optimize, optimize_manual, recalculate)
 
 router=APIRouter(prefix='/api/planning')
 
@@ -72,6 +73,27 @@ class VersionAction(Payload):
     note: str=Field(default='',max_length=240)
 
 
+def _validate_delivery_modes(body, draft):
+    """Reject prohibited choices before queueing a road calculation."""
+    tasks = normalize(body)['tasks']
+    if draft is None:
+        for task in tasks.values():
+            mode = task['delivery_mode']
+            if mode == 'COMMON_ONLY' and task['common_unit_price'] is None:
+                raise ApiError(422, 'DELIVERY_PRICE_MISSING', f"门店 {task['code']} 仅允许共配，请配置共配单价后重新冻结。")
+            if mode == 'DEDICATED_ONLY' and not task['quote']:
+                raise ApiError(422, 'DELIVERY_PRICE_MISSING', f"门店 {task['code']} 仅允许专车配送，请配置有效专车报价后重新冻结。")
+        return
+    dedicated = set(draft.auto_dedicated_ids)
+    for route in draft.routes:
+        dedicated.update(route.task_ids)
+    for ids, by_car in ((dedicated, True), (draft.common_ids, False)):
+        for task_id in ids:
+            task = tasks.get(task_id)
+            if task and (issue := delivery_mode_conflict(task, dedicated=by_car)):
+                raise ApiError(422, issue['code'], issue['message'], [issue])
+
+
 def get_plan(db,plan_id):
     row=db.get(PlanVersion,plan_id)
     if not row: raise ApiError(404,'PLAN_NOT_FOUND','方案版本不存在。')
@@ -106,6 +128,9 @@ def create_job(payload:NewJob,request:Request,identity:Identity=Depends(authenti
             db,snapshot,input_context(db,snapshot.delivery_date,group_id=snapshot.group_id),body=body):
         raise ApiError(409,'INPUT_CHANGED','输入已变化，请先重新冻结当日快照。')
     if payload.kind=='MANUAL' and payload.draft is None: raise ApiError(422,'DRAFT_REQUIRED','请提交人工调整内容。')
+    if payload.kind == 'MANUAL' and not snapshot_delivery_modes_current(db, body):
+        raise ApiError(409, 'INPUT_CHANGED', '门店配送方式已变化，请重新冻结输入后规划。')
+    _validate_delivery_modes(body, payload.draft if payload.kind == 'MANUAL' else None)
     if payload.parent_id:
         parent=get_plan(db,payload.parent_id)
         if parent.snapshot_id!=snapshot.id: raise ApiError(422,'SNAPSHOT_MISMATCH','调整必须使用原方案冻结输入；更新输入请重新规划。')

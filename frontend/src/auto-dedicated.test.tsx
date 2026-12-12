@@ -51,3 +51,17 @@ it('重新打开核算结果仍保留自动专车意图，失败待分车的票�
  call.mockImplementation(async(path:string,method='GET')=>path==='/planning/plans/P'?{...saved,result:{...saved.result,algorithm:{...saved.result.algorithm,mode:'MANUAL_AUTO_DEDICATED',automatic_dedicated_ids:['S1']}}}:old(path,method));
  await edit();expect((screen.getByLabelText('配送安排 T01') as HTMLSelectElement).value).toBe('dedicated_auto');
 });
+it('人工调整按门店快照限制配送，旧快照默认两种均可，原有冲突须先处理',async()=>{
+ const old=call.getMockImplementation()!;
+ const stores=[{id:'S1',delivery_mode:'DEDICATED_ONLY'},{id:'S2',delivery_mode:'COMMON_ONLY'}];
+ call.mockImplementation(async(path:string,method='GET')=>path==='/planning/plans/P'?{...saved,input:{...saved.input,stores}}:old(path,method));
+ await edit();
+ const options=(code:string)=>Array.from((screen.getByLabelText('配送安排 '+code) as HTMLSelectElement).options).filter(o=>!o.disabled).map(o=>o.value);
+ expect(options('T01')).toEqual(['dedicated_auto','unassigned','V']);
+ expect(options('T02')).toEqual(['common','unassigned']);
+ expect(options('T03')).toEqual(['dedicated_auto','common','unassigned','V']);
+ const submit=screen.getByRole('button',{name:'开始核算'}) as HTMLButtonElement;
+ expect(submit.disabled).toBe(true);
+ fireEvent.change(screen.getByLabelText('配送安排 T01'),{target:{value:'dedicated_auto'}});
+ expect(submit.disabled).toBe(false);
+});

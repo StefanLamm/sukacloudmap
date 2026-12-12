@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from app.api import ApiError, event, stamp, stale
+from app.delivery_modes import allows_common, allows_dedicated
 from app.master_schemas import BEIJING, SCHEMAS, plain, today
 from app.location_tasks import location_metadata
 from app.regions import infer_region, persisted_region
@@ -192,6 +193,7 @@ def catalog(db, delivery_date: date | None = None, *, infer_regions=True):
         override = store_days.get(s.id)
         row.update(day_revision=override.revision if override else 0, day_override=bool(override),
                    **receiving_deadline(s, date.fromisoformat(day), override))
+        dedicated = allows_dedicated(s.delivery_mode)
         q = effective.get(s.dedicated_quote_id)
         warehouse = warehouse_map[s.warehouse_id]
         missing = []
@@ -204,8 +206,10 @@ def catalog(db, delivery_date: date | None = None, *, infer_regions=True):
         if warehouse.longitude is None or warehouse.crs != "GCJ02":
             missing.append("仓库坐标未就绪")
         row.update(warehouse_name=warehouse.name, dedicated_quote_version=quote_json(q) if q else None,
-                   dedicated_quote_available=q is not None, common_available=s.common_unit_price is not None,
-                   dedicated_config_missing=missing, dedicated_config_ready=not missing, road_verified=False)
+                   dedicated_quote_available=dedicated and q is not None,
+                   common_available=allows_common(s.delivery_mode) and s.common_unit_price is not None,
+                   dedicated_config_missing=missing if dedicated else [],
+                   dedicated_config_ready=dedicated and not missing, road_verified=False)
         store_rows.append(row)
     vehicle_rows = []
     for v in vehicles:
@@ -235,6 +239,9 @@ def compatibility(db, store_ids, delivery_date):
     selected = [by_id[sid] for sid in store_ids]
     reasons, groups = [], {}
     for s in selected:
+        if not allows_dedicated(s["delivery_mode"]):
+            reasons.append(f"{s['code']} {s['name']} 仅允许共配，不能加入专车线路")
+            continue
         q = s["dedicated_quote_version"]
         if q is None:
             reasons.append(f"{s['code']} {s['name']} 缺少该日期有效的专车报价")
@@ -244,8 +251,8 @@ def compatibility(db, store_ids, delivery_date):
                                     "parameters": {k: q[k] for k in ["mode", "per_km", "base_price", "included_stops", "extra_stop_price"]}, "store_ids": []})["store_ids"].append(s["id"])
     if len({s["warehouse_id"] for s in selected}) > 1:
         reasons.append("出货仓不同，不能合为一条专车线路")
-    signatures = {s["dedicated_quote_version"]["signature"] for s in selected if s["dedicated_quote_version"] is not None}
+    signatures = {s["dedicated_quote_version"]["signature"] for s in selected if s["dedicated_quote_available"]}
     if len(signatures) > 1:
         reasons.append("计费模式或完整价格参数不同，不能合线")
     return {"compatible": not reasons, "reasons": reasons, "groups": list(groups.values()), "delivery_date": data["delivery_date"],
-            "notice": "此结果仅判断同仓与报价兼容；容量、时间和真实货车道路仍需规划时校验。"}
+            "notice": "此结果仅判断配送方式、同仓与报价兼容；容量、时间和真实货车道路仍需规划时校验。"}
