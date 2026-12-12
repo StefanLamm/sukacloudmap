@@ -15,7 +15,7 @@ from test_route_columns import problem, plan
 @pytest.fixture(autouse=True)
 def private_slots(tmp_path, monkeypatch):
     monkeypatch.setattr(parallel, '_resources', lambda: (8, 4096))
-    monkeypatch.setattr(parallel, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.setattr(parallel, '_lock_root', lambda: tmp_path / 'slots')
 
 
 def broken(output, data, matrix, generation, strategy, seed, deadline, incumbent):

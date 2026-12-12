@@ -270,7 +270,7 @@ it('历史低价、复核范围、差额、道路状态与首解各自按本轮�
    path==='/planning/plans/P'?shown:initial(path));
  render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
  expect(await screen.findByText(/已复核范围内最低 V2/)).toBeTruthy();
- for(const text of [/节省 ¥40.00/,/较复核基准 · 持平/,/车辆已停用/,/首次独立复核通过 4秒/,/首份完整候选用时 3秒/,/整单费用下界未取得/,/^全共配方案$/]){
+ for(const text of [/快照关系未记录，账面差额 · 减少 ¥40.00/,/较复核基准 · 持平/,/车辆已停用/,/首次独立复核通过 4秒/,/首份完整候选用时 3秒/,/整单费用下界未取得/,/^全共配方案$/]){
    expect(screen.getByText(text)).toBeTruthy();
  }
  expect(screen.queryByText('¥0.00')).toBeNull();
@@ -288,4 +288,27 @@ it('进度断线后从已确认游标续读，不再载入请求和结果详情'
  expect(resumed.progress_cursor).toBe(9);
  expect(resumed.progress?.stage).toBe('COMPLETE');
  expect(mock.api.mock.calls.map(c=>c[0])).toEqual([7,7,8].map(n=>'/planning/jobs/J/progress?after='+n));
+});
+
+it.each([
+ {eligible:0,failed:0,label:'无历史版本，本轮没有可比较的历史费用。'},
+ {eligible:1,failed:1,label:'历史整单复核未通过'},
+ {eligible:1,failed:0,label:'未完成历史整单复核'},
+])('区分无历史、未送审与失败 $label',async({eligible,failed,label})=>{
+ const initial=mock.api.getMockImplementation()!;
+ const history={latest_version:eligible||null,latest_fee:eligible?'100.00':null,latest_same_snapshot:false,
+  saved_fee_difference:eligible?'-30.00':null,latest_input_changes:['订单件数或出货仓变化','报价或区域附加费变化'],
+  verified_min_fee:null,verified_min_version:null,current_fee:'70.00',delta_verified:null,adopted_version:null,
+  eligible,submitted:failed,verified:0,skipped:eligible-failed,failed,partial:!!eligible,versions:[]};
+ const shown={...plan,result:{...result,algorithm:{...result.algorithm,history,cost_candidate_pool_optimal:true}}};
+ mock.api.mockImplementation(async(path:string)=>path.includes('/plans?')?{items:[shown],total:1,head_version:1}:
+  path==='/planning/plans/P'?shown:initial(path));
+ render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
+ expect(await screen.findByText(label)).toBeTruthy();
+ expect(screen.queryByText(/节省 ¥/)).toBeNull();
+ expect(screen.getByText(/仅证明在选线器收到的候选集中费用最低/)).toBeTruthy();
+ if(eligible){
+   expect(screen.getByText(/跨快照账面差额 · 减少 ¥30.00/)).toBeTruthy();
+   expect(screen.getByText(/订单件数或出货仓变化、报价或区域附加费变化/)).toBeTruthy();
+ }
 });

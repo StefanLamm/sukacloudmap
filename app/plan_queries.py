@@ -43,14 +43,14 @@ def _snapshot_states(db, ids, context):
     if not ids:
         return {}
     query = select(
-        InputSnapshot.id, InputSnapshot.version, InputSnapshot.delivery_date, InputSnapshot.group_id,
+        InputSnapshot.id, InputSnapshot.version, InputSnapshot.created_at, InputSnapshot.delivery_date, InputSnapshot.group_id,
         InputSnapshot.input_fingerprint, InputSnapshot.demand_revision, InputSnapshot.content_hash,
         case((InputSnapshot.input_fingerprint != context['fingerprint'], InputSnapshot.content)).label('content'),
     ).where(InputSnapshot.id.in_(ids))
     states = {}
     for snapshot in db.execute(query):
         states[snapshot.id] = {
-            'snapshot_version': snapshot.version,
+            'snapshot_version': snapshot.version, 'snapshot_created_at': stamp(snapshot.created_at),
             'input_fingerprint': snapshot.input_fingerprint,
             'input_changed': not snapshot_input_is_current(db, snapshot, context),
         }

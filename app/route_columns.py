@@ -697,6 +697,8 @@ def select_portfolio(body, road, results, *, seconds, cancelled=lambda: False, p
                 break
         control()
         classes = _vehicle_classes(data, columns, control)
+        diagnostics['model_distinct_orders'] = len({
+            tuple(row['task_ids']) for group in classes for row in group['patterns']})
         if parallel_orders := getattr(road, 'parallel_orders', None):
             included = set()
             for group in classes:

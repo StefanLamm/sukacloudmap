@@ -84,7 +84,9 @@ def test_daily_default_enters_joint_and_parallel_stages_and_keeps_long_budget_lo
         'critical_edge_collection': True, 'quote_group_rotation': False, 'gain_time_allocation': False,
         'generation_selection_loop': expect_cycles, 'pyvrp_group_generation': budget < 600,
         'pyvrp_indexed_current_receipts': False,
-        'early_km_group_search': budget == 1000, 'prioritize_km_bridges': False,
+        'early_km_group_search': budget == 1000 or expect_cycles, 'prioritize_km_bridges': False,
+        'incremental_pool': True, 'current_receipts': True, 'chain_scheduling': True,
+        'adaptive_expansion': expect_cycles, 'adaptive_neighborhoods': True, 'parallel_refresh': expect_cycles,
     }
     stages = {row['stage']: row for row in result['algorithm']['stages']}
     seed = stages['CURRENT_INPUT_COLD_SEED']['details']
@@ -95,7 +97,7 @@ def test_daily_default_enters_joint_and_parallel_stages_and_keeps_long_budget_lo
     assert stages['JOINT_REOPTIMIZATION']['details']['stop_reason'] == 'TEST_JOINT_ENTERED'
     assert not stages['JOINT_REOPTIMIZATION']['details']['skipped']
     assert stages['PYVRP_GROUP_GENERATION']['details']['stop_reason'] == (
-        'UNSUPPORTED_ROAD' if budget < 600 or budget == 1000 else 'SWITCH_DISABLED')
+        'UNSUPPORTED_ROAD' if budget < 600 or budget == 1000 or expect_cycles else 'SWITCH_DISABLED')
     expansion = stages['CANDIDATE_EXPANSION']['details']
     assert expansion['stop_reason'] == ('TEST_CYCLES_ENTERED' if expect_cycles else 'SWITCH_DISABLED')
     assert expansion['skipped'] is (not expect_cycles)

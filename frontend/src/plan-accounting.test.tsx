@@ -25,7 +25,7 @@ it('不优化时核算请求严格保留人工顺序，并显示前后报价',as
  await waitFor(()=>expect(mock.api.mock.calls.some(c=>c[0]==='/planning/jobs'&&c[1]==='POST')).toBe(true));
  const payload=mock.api.mock.calls.find(c=>c[0]==='/planning/jobs'&&c[1]==='POST')?.[2];
  expect(payload.optimize_routes).toBe(false);expect(payload.draft.routes[0]).toEqual({vehicle_id:'V',task_ids:['B','A']});
- expect(screen.getByText('核算前 ¥120.00 → 最新报价 ¥100.00')).toBeTruthy();expect(screen.getByText('减少 ¥20.00')).toBeTruthy();
+ expect(screen.getByText('核算前 ¥120.00 → 冻结报价核算后 ¥100.00')).toBeTruthy();expect(screen.getByText('减少 ¥20.00')).toBeTruthy();
  expect(screen.queryByText('本次费用对比包含仓库归属或其他规划输入变化，请结合快照查看。')).toBeNull();
 });
 it.each([true,false])('费用对比input_changed=%s时仅在true显示规划输入变化提示',async(inputChanged)=>{
@@ -33,7 +33,7 @@ it.each([true,false])('费用对比input_changed=%s时仅在true显示规划输�
  const shown={...plan,result:{...result,comparison:{...result.comparison,input_changed:inputChanged}}};
  mock.api.mockImplementation(async(path:string,method='GET')=>path==='/planning/plans/P'?shown:original(path,method));
  render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
- expect(await screen.findByText('核算前 ¥120.00 → 最新报价 ¥100.00')).toBeTruthy();
+ expect(await screen.findByText('核算前 ¥120.00 → 冻结报价核算后 ¥100.00')).toBeTruthy();
  expect(Boolean(screen.queryByText('本次费用对比包含仓库归属或其他规划输入变化，请结合快照查看。'))).toBe(inputChanged);
  expect(screen.getByText('减少 ¥20.00')).toBeTruthy();
 });
@@ -75,7 +75,7 @@ it.each([{seconds:2254,minutes:'37.6'},{seconds:5618,minutes:'93.6'},{seconds:0,
  render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
  expect(await screen.findByText('等待 '+minutes+' 分钟')).toBeTruthy();
  expect(stop.wait_seconds).toBe(seconds);
- expect(screen.getByText('核算前 ¥120.00 → 最新报价 ¥100.00')).toBeTruthy();
+ expect(screen.getByText('核算前 ¥120.00 → 冻结报价核算后 ¥100.00')).toBeTruthy();
 });
 
 it('真实驾车人工核算使用本轮高德道路并保留指定顺序',async()=>{
@@ -113,4 +113,17 @@ it.each(unsupported.flatMap(cap=>['OPTIMIZE','MANUAL'].map(kind=>({...cap,kind})
  const payload=mock.api.mock.calls.find(c=>c[0]==='/planning/jobs'&&c[1]==='POST')![2];
  expect(payload.kind).toBe(kind);expect(payload).not.toHaveProperty('refresh_roads');expect(payload.call_limit).toBeNull();
  if(kind==='MANUAL')expect(payload.draft.routes).toEqual([{vehicle_id:'V',task_ids:['A','B']}]);
+});
+
+it('驾车参考草稿缺价仅列小计并停止费用比较',async()=>{
+ const initial=mock.api.getMockImplementation()!;
+ const shown={...plan,snapshot_created_at:'2026-11-09T17:45:02+08:00',blocking_issue_count:1,unassigned_count:0,result:{...result,road_source:'DRIVING',fees_complete:false}};
+ mock.api.mockImplementation(async(path:string)=>path.includes('/plans?')?{items:[shown],total:1,head_version:1}:path==='/planning/plans/P'?shown:initial(path));
+ await editor();
+ expect(screen.getByText('已核算小计（费用不完整）')).toBeTruthy();
+ expect(screen.getByText('已核算小计 ¥100.00')).toBeTruthy();
+ expect(screen.getByText(/输入快照 V1 · 冻结于 2026-11-09 17:45:02/)).toBeTruthy();
+ expect(screen.queryByText('驾车参考费用')).toBeNull();
+ expect(screen.getByText(/按所选版本的冻结报价/)).toBeTruthy();
+ expect(screen.queryByText(/最新报价|减少 ¥20/)).toBeNull();
 });

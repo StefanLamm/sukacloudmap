@@ -22,6 +22,12 @@ class DeepExperiments:
     pyvrp_indexed_current_receipts: bool = False
     early_km_group_search: bool = False
     prioritize_km_bridges: bool = False
+    adaptive_neighborhoods: bool = False
+    adaptive_expansion: bool = False
+    current_receipts: bool = False
+    chain_scheduling: bool = False
+    incremental_pool: bool = False
+    parallel_refresh: bool = False
 
     def __post_init__(self):
         for name in ('candidate_retention', 'native_candidate_retention'):

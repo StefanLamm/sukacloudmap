@@ -34,13 +34,13 @@ def compact(key):
 class CandidateRetention:
     """Call ``flush`` between native slices/stages, never inside a callback.
 
-    The ordinary callback adds an immutable identity to a bounded list. The
+    The ordinary callback adds an immutable identity to a bounded ordered set. The
     buffer cap is explicit: overload drops arrivals rather than silently doing
     expensive pruning in a native callback. Counts describe observations, so
     an evicted identity seen again is a new admission, not a global-unique
     count. No unbounded set of all observed identities is kept.
     """
-    def __init__(self, policy='first', limit=10000, batch_size=512, data=None, control=None):
+    def __init__(self, policy='first', limit=10000, batch_size=512, data=None, control=None, *, early_dedup=True):
         if policy not in POLICIES:
             raise ValueError('Unsupported candidate retention policy')
         if (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
@@ -49,7 +49,8 @@ class CandidateRetention:
         self.policy, self.limit, self.batch_size, self.data = policy, limit, batch_size, data
         self.control = control
         self.entries = OrderedDict()
-        self.pending = []
+        self.early_dedup = early_dedup
+        self.pending = OrderedDict() if early_dedup else []
         self.pending_limit = max(batch_size, 4 * limit)
         self.counts = Counter()
         self.flush_seconds = 0.
@@ -69,8 +70,14 @@ class CandidateRetention:
                 self.counts['admitted_candidates'] += 1
             else:
                 self.counts['capacity_rejected_observations'] += 1
+        elif self.early_dedup and key in self.pending:
+            self.counts['duplicate_observations'] += 1
+            self.pending.move_to_end(key)
         elif len(self.pending) < self.pending_limit:
-            self.pending.append(key)
+            if self.early_dedup:
+                self.pending[key] = None
+            else:
+                self.pending.append(key)
         else:
             self.counts['buffer_rejected_observations'] += 1
 
@@ -126,25 +133,30 @@ class CandidateRetention:
             self.flush_seconds += perf_counter() - started
 
     def _flush(self):
-        self.counts['flushes'] += 1
+        # Commit counters together with the replacement. A deadline during
+        # diversity ranking must leave both the old pool and pending batch intact.
+        delta = Counter(flushes=1)
         candidates = OrderedDict.fromkeys(self.entries)
         for index, key in enumerate(self.pending):
             if self.control and index % 64 == 0:
                 self.control()
             if key in candidates:
-                self.counts['duplicate_observations'] += 1
+                delta['duplicate_observations'] += 1
                 candidates.move_to_end(key)
             else:
-                self.counts['admitted_candidates'] += 1
+                delta['admitted_candidates'] += 1
                 candidates[key] = None
         if len(candidates) > self.limit:
-            self.counts['evicted_candidates'] += len(candidates) - self.limit
+            delta['evicted_candidates'] += len(candidates) - self.limit
             keys = (list(candidates)[-self.limit:] if self.policy == 'batch_dedup'
                     else self._diverse(candidates))
         else:
             keys = list(candidates)
-        self.entries.clear()
-        self.entries.update((key, compact(key)) for key in keys)
+        replacement = OrderedDict((key, self.entries.get(key) or compact(key)) for key in keys)
+        delta['entered_candidates'] = len(replacement.keys() - self.entries.keys())
+        delta['replaced_candidates'] = len(self.entries.keys() - replacement.keys())
+        self.entries = replacement
+        self.counts.update(delta)
         self.pending.clear()
 
     def values(self):
@@ -171,13 +183,13 @@ class CandidateRetention:
                 **{key: self.counts[key] for key in (
                     'generated_observations', 'duplicate_observations', 'admitted_candidates',
                     'capacity_rejected_observations', 'buffer_rejected_observations',
-                    'evicted_candidates', 'flushes')},
+                    'evicted_candidates', 'entered_candidates', 'replaced_candidates', 'flushes')},
                 'fees_evaluated_in_observer': 0, 'network_calls_in_observer': 0,
                 'global_unique_count_available': False}
 
 
 def replay_frozen_stream(events, *, policies=('first', 'batch_dedup', 'diversity'),
-                         limit=10000, batch_size=512, data=None, explicit_boundaries=False):
+                         limit=10000, batch_size=512, data=None, explicit_boundaries=False, early_dedup=True):
     """Replay one frozen identity stream without search, network, or selection.
 
     Events are candidate dictionaries, optionally interspersed with
@@ -187,7 +199,7 @@ def replay_frozen_stream(events, *, policies=('first', 'batch_dedup', 'diversity
     search performance. The caller can price/select each returned pool against
     the same frozen graph and protected complete allocations.
     """
-    pools = {policy: CandidateRetention(policy, limit, batch_size, data) for policy in policies}
+    pools = {policy: CandidateRetention(policy, limit, batch_size, data, early_dedup=early_dedup) for policy in policies}
     stream_count, seen, stream_duplicates = 0, set(), 0
     allocation_keys, complete_recipes = set(), []
     for event in events:

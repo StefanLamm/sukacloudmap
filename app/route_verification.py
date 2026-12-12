@@ -8,6 +8,7 @@ measurements rather than chasing changing traffic responses.
 """
 from copy import deepcopy
 from decimal import Decimal
+from functools import lru_cache
 from itertools import combinations, permutations
 import time
 
@@ -165,6 +166,9 @@ class DrivingCollector:
         return self.frozen.known_segment(origin, destination)
 
     def segment(self, vehicle, origin, destination, departure):
+        return self.bind(vehicle, origin, destination, departure, measured_only=False)
+
+    def bind(self, vehicle, origin, destination, departure, *, measured_only):
         self.control()
         if self.cancelled():
             raise StopSearch('CANCELLED')
@@ -174,6 +178,8 @@ class DrivingCollector:
                 code, message = self.failed_directions[key]
                 raise RoadError(code, message)
             reused = self.road.batch_receipt(key) if self.job_fresh_only else None
+            if measured_only and reused is None:
+                raise RoadError('ROAD_NOT_COLLECTED', '重组仅允许使用本轮已测方向')
             if not self.initial_pass:
                 self.optional_control()
                 if reused is None and self.max_bridge_edges is not None and self.bridge_edges >= self.max_bridge_edges:
@@ -208,6 +214,28 @@ class DrivingCollector:
 
     def stats(self):
         return self.road.stats()
+
+
+class _MeasuredSelectionRoad:
+    """Read sealed scalars on demand. Only materialized lines need full geometry."""
+    force_refresh = False
+    call_limit = 0
+    io_seconds = 0.
+
+    def __init__(self, collector):
+        self.collector = collector
+        self.deadline_limited_candidates = collector.frozen.deadline_limited_candidates
+        self.metric = lru_cache(maxsize=32768)(collector.road.batch_metric)
+
+    def known_segment(self, origin, destination):
+        key = self.collector.frozen.key(origin, destination)
+        return self.metric(key)
+
+    def segment(self, vehicle, origin, destination, departure):
+        return self.collector.bind(vehicle, origin, destination, departure, measured_only=True)
+
+    def stats(self):
+        return self.collector.frozen.stats()
 
 
 class _ProposalRoad:
@@ -598,7 +626,7 @@ def _allocation_key(draft):
 
 def validate_driving(body, road, candidate, alternatives, *, cancelled, control,
                      repair_control, progress, selection_seconds=5, complete_recipes=(),
-                     max_bridge_edges=64, deadline_limited_candidates=False):
+                     max_bridge_edges=64, deadline_limited_candidates=False, current_receipts=False):
     """Return the cheapest verified allocation found on the fresh batch."""
     data = normalize(body)
     collector = DrivingCollector(road, cancelled, control, max_bridge_edges=max_bridge_edges,
@@ -640,6 +668,9 @@ def validate_driving(body, road, candidate, alternatives, *, cancelled, control,
         whole_comparisons = 0
         consolidations = []
         optional_stop = None
+        selection_stats = {}
+        use_batch = (current_receipts and collector.job_fresh_only
+                     and callable(getattr(road, 'batch_metric', None)))
 
         def optional_control():
             proof_control()
@@ -648,7 +679,10 @@ def validate_driving(body, road, candidate, alternatives, *, cancelled, control,
         def selection_interrupted():
             nonlocal optional_stop
             try:
-                proof_control()
+                if use_batch:
+                    optional_control()
+                else:
+                    proof_control()
             except StopSearch as exc:
                 optional_stop = exc.reason
                 return True
@@ -688,15 +722,28 @@ def validate_driving(body, road, candidate, alternatives, *, cancelled, control,
             proof_control()
             from app.route_columns import select_portfolio
             seconds = selection_seconds() if callable(selection_seconds) else selection_seconds
-            joined = select_portfolio(body, collector.frozen, [current] + list(alternatives),
+            view = _MeasuredSelectionRoad(collector) if use_batch else collector.frozen
+            joined = select_portfolio(body, view, [current] + list(alternatives),
                                       candidate_recipes=repair_recipes, complete_recipes=complete_recipes,
                                       seconds=max(0, seconds), cancelled=selection_interrupted)
+            selection_stats = {k: joined['algorithm'][k] for k in (
+                'column_count', 'model_distinct_orders', 'unknown_metric_recipes', 'complete_recipes_missing_metrics',
+                'candidate_pool_truncated', 'elapsed_seconds', 'stop_reason') if k in joined.get('algorithm', {})}
+            if use_batch:
+                selection_stats.update(metric_cache_misses=view.metric.cache_info().misses,
+                                       before_fee=current['total_fee'])
             if optional_stop is not None:
                 raise StopSearch(optional_stop)
             if complete(data, joined) and result_rank(joined) < result_rank(current):
+                if use_batch:
+                    # Even a matched source copied by the selector must bind original receipts.
+                    rebound = replay(data, recipe(joined), view, optional_control)
+                    if not complete(data, rebound) or result_rank(rebound) != result_rank(joined):
+                        raise StopSearch('RECEIPT_REBIND_FAILED')
+                    joined = rebound
                 protect(joined)
         except StopSearch as exc:
-            if exc.reason not in {'CANCELLED', 'TIME_BUDGET', 'VALIDATION_PROOF_RESERVE'}:
+            if exc.reason not in {'CANCELLED', 'TIME_BUDGET', 'VALIDATION_PROOF_RESERVE', 'RECEIPT_REBIND_FAILED'}:
                 raise
             optional_stop = exc.reason
         if cancelled():
@@ -704,6 +751,9 @@ def validate_driving(body, road, candidate, alternatives, *, cancelled, control,
         else:
             control()
         current, selected, verified_at = protected
+        if 'before_fee' in selection_stats:
+            selection_stats.update(after_fee=current['total_fee'],
+                fee_reduction=format(Decimal(selection_stats['before_fee']) - Decimal(current['total_fee']), '.2f'))
         finished_at = int(time.time())
         stats = road.stats()
         ages = [row['received_at'] for row in selected.values()]
@@ -723,6 +773,8 @@ def validate_driving(body, road, candidate, alternatives, *, cancelled, control,
                       'bridge_edge_limit': collector.max_bridge_edges,
                       'bridge_budget_exhausted': collector.bridge_budget_exhausted,
                       'whole_plan_comparisons': whole_comparisons,
+                      'selection_scope': 'ALL_CURRENT_JOB_DIRECTIONS' if use_batch else 'COLLECTED_SUBSET',
+                      'selection_stats': selection_stats,
                       'optional_stop_reason': optional_stop, 'verified_checkpoints': protected_count,
                       'last_checkpoint_at': verified_at,
                       'repairs': repair_log, 'consolidations': consolidations,

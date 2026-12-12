@@ -227,7 +227,7 @@ def _decode_response(response, task_ids, capacities, directions, clients, check,
     return proposals, diagnostics
 
 
-def generate(data, measured_rows, *, seconds, seed, control, absolute_deadline=None):
+def generate(data, measured_rows, *, seconds, seed, control, absolute_deadline=None, prize_percent=100):
     """Return route identities. The caller independently reprices and checks them."""
     started = monotonic()
 
@@ -251,6 +251,13 @@ def generate(data, measured_rows, *, seconds, seed, control, absolute_deadline=N
     try:
         try:
             request, task_ids, capacities, directions = _request(data, measured_rows, deadline, seed, check)
+            if type(prize_percent) is not int or not 80 <= prize_percent <= 120:
+                raise ValueError('Invalid optional-stop search weight')
+            # Modify only the private native model. Mandatory clients have no
+            # prize. Decimal tariffs on data remain authoritative in selection.
+            for client in request['clients']:
+                if client[6] is not None:
+                    client[6] = client[6] * prize_percent // 100
         except (KeyError, TypeError, ValueError, ArithmeticError):
             check()
             return result('PYVRP_UNSUPPORTED_INPUT')

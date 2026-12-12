@@ -77,7 +77,7 @@ def _rank(data, routes, common_costs):
     return missing, fee, sum(route['meters'] for route in routes), len(routes)
 
 
-def select_candidate_routes(data, candidates, incumbent_candidates, time_limit, cancelled=None):
+def select_candidate_routes(data, candidates, incumbent_candidates, time_limit, cancelled=None, *, cost_only=False):
     """Return compact routes and finite-pool diagnostics, preserving a safe fallback.
 
     Objectives are lexicographic: missing tickets, integer-cent total cost,
@@ -94,6 +94,9 @@ def select_candidate_routes(data, candidates, incumbent_candidates, time_limit, 
                    'distance_optimal_for_coverage_and_cost': False,
                    'vehicle_count_optimal_for_coverage_cost_distance': False,
                    'objective_order': ['unassigned', 'total_fee_cents', 'total_meters', 'vehicles']}
+
+    if cost_only:
+        diagnostics['objective_order'] = diagnostics['objective_order'][:2]
 
     def check_cancelled():
         if cancelled and cancelled():
@@ -341,6 +344,9 @@ def select_candidate_routes(data, candidates, incumbent_candidates, time_limit, 
                            cost_optimal_for_coverage=money_optimal,
                            cost_candidate_pool_optimal=coverage_optimal and money_optimal,
                            cost_mip_gap=0.0 if coverage_optimal and money_optimal else None)
+        if cost_only:
+            # A monetary certificate does not establish the tie objectives.
+            return finish(best, None if coverage_optimal and money_optimal else 'TIME_LIMIT')
         distance_optimal = vehicle_optimal = False
         secondary_reason = None
         # Tie optimization cannot spend one more cent or lose one more ticket,

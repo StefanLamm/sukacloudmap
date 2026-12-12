@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     truck_live_calls_enabled: bool = False
     truck_job_max_calls: int | None = Field(default=None, ge=0)
     planning_worker_process: bool = True
+    planning_max_concurrent_jobs: int = Field(default=1, ge=0, le=4)
+    planning_trace_days: int = Field(default=7, ge=0, le=30)
     planning_adaptive_budget: bool = True
     planning_parallel_search: bool = True
     planning_joint_reoptimization: bool = True

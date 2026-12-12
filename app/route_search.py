@@ -406,9 +406,12 @@ class JointSearch:
             states=dict(sorted(following.items(),key=lambda item:self.rank(item[1]))[:128])
         for rows in sorted(states.values(),key=self.rank)[:8]:self.consider(rows)
 
-    def pack(self, *, selection_candidates=None, selection_share=.15):
+    def pack(self, *, selection_candidates=None, selection_share=.15, cost_only=False):
         self.control();self.pack_count+=1;self.phase='joint_fleet_selection'
         selected=False;solver_finished=False
+        started = time.monotonic()
+        before = Decimal(self.best['total_fee'])
+        diagnostics = {'fallback_reason': 'SOLVER_UNAVAILABLE' if self.pool else 'EMPTY_POOL'}
         try:
             from app.route_selection import select_candidate_routes
         except ImportError:
@@ -416,14 +419,29 @@ class JointSearch:
         if select_candidate_routes and self.pool:
             allowance=min(10,max(.05,self.remaining()*selection_share))
             candidates = list(self.pool.values()) if selection_candidates is None else selection_candidates
-            answer=select_candidate_routes(self.data,candidates,self.best_routes,allowance,self.cancelled)
+            answer=select_candidate_routes(self.data,candidates,self.best_routes,allowance,self.cancelled,
+                                           **({'cost_only': True} if cost_only else {}))
             if isinstance(answer,tuple):rows,diagnostics=answer
             else:rows=answer.get('routes',[]);diagnostics=answer.get('diagnostics',{})
-            self.pack_diagnostics.append(diagnostics)
-            if len(self.pack_diagnostics)>64:del self.pack_diagnostics[:-64]
-            solver_finished=bool(diagnostics.get('candidate_pool_optimal'))
+            solver_finished = bool(diagnostics.get(
+                'cost_candidate_pool_optimal' if cost_only else 'candidate_pool_optimal'))
             selected=self.consider(rows)
-        if not selected and not solver_finished:self.beam_pack()
+        after_solver = Decimal(self.best['total_fee'])
+        beam_started = time.monotonic()
+        # Intermediate currency-only passes must not trigger a beam merely
+        # because the distance/vehicle tie proofs were deliberately deferred.
+        fallback = not selected and not solver_finished
+        diagnostics.update(cost_only=cost_only, beam_called=fallback,
+                           selection_and_verification_seconds=round(beam_started - started, 6),
+                           selection_fee_reduction=str(before - after_solver))
+        self.pack_diagnostics.append(diagnostics)
+        if len(self.pack_diagnostics)>64:del self.pack_diagnostics[:-64]
+        try:
+            if fallback:
+                self.beam_pack()
+        finally:
+            diagnostics.update(beam_seconds=round(time.monotonic() - beam_started, 6) if fallback else 0.,
+                               beam_fee_reduction=str(after_solver - Decimal(self.best['total_fee'])))
         self.phase='diverse_route_generation'
 
     def split_and_relocate(self):

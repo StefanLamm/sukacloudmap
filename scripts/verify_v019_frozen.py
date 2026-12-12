@@ -30,10 +30,13 @@ class DemandRoad(FrozenEvidenceRoad):
     """Expose only already requested edges. No HTTP and no simulated provider latency."""
     production_planning = True
     settings = SimpleNamespace(road_calls_enabled=True, road_qps=30)
-    def __init__(self, path):
-        super().__init__(path)
+    def __init__(self, path, **kwargs):
+        super().__init__(path, **kwargs)
         self.seen = set()
         self.route_seed_samples = {}
+
+    def stats(self):
+        return {**super().stats(), 'job_measured_directions': len(self.seen)}
 
     def known_segment(self, origin, destination):
         if (origin['id'], destination['id']) in self.seen:
@@ -51,7 +54,7 @@ def run(args):
     expected = json.loads(args.proof.read_bytes())
     data = normalize(body)
     source = app_source_inventory()['app_source_hash']
-    road = (DemandRoad if args.cache == 'demand' else FrozenEvidenceRoad)(args.graph)
+    road = (DemandRoad if args.cache == 'demand' else FrozenEvidenceRoad)(args.graph, load_hints=False)
     road.route_seed_samples = {}
     road.adaptive_budget = True
     if content_hash(body) != expected['input_hash'] or road.graph_hash != expected['graph_hash']:
@@ -98,7 +101,7 @@ def run(args):
                                experiments=switches)
     elapsed = monotonic() - started
     # Independent audit uses the full frozen graph, never a warm hint during search.
-    checker = FrozenEvidenceRoad(args.graph)
+    checker = FrozenEvidenceRoad(args.graph, load_hints=False)
     try:
         checked = audit(body, result, checker)
     finally:
@@ -129,6 +132,9 @@ def run(args):
         'dedicated_fee': result['check']['dedicated_fee'], 'calls': 0,
         'directions_revealed': len(road.seen) if isinstance(road, DemandRoad) else None,
         'history': algorithm.get('history'), 'candidate_count': algorithm.get('candidate_count'),
+        'retention': algorithm.get('candidate_retention'),
+        'model_orders': [s.get('details', {}).get('model_distinct_orders') for s in algorithm.get('stages', [])
+                         if s['stage'] in ('COLUMN_SELECTION', 'FINAL_POOL_SELECTION')],
         'fragment_count': road.plan_history.fragments if fragments else 0,
         'first_verified': algorithm.get('first_verified_total_wait_seconds'),
         'first_history_match': algorithm.get('first_history_match_total_wait_seconds'),

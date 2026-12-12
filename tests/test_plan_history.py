@@ -158,3 +158,47 @@ def test_independent_review_does_not_borrow_stored_metrics_or_other_group(basis,
     history.review(normalize(body), road, lambda: None, lambda r: None, pytest.fail)
     assert history.best_version == 1 and history.best['total_fee'] == '100.00'
     assert all(r['status'] == 'VERIFIED' for r in history.versions)
+
+
+def test_cross_snapshot_changes_report_book_difference_only():
+    from app.plan_history import _changes
+    body, road, history, _ = example()
+    changed = deepcopy(body)
+    changed['tasks'][0].update(pieces=2, common_unit_price='2.50')
+    history.latest_same_snapshot = False
+    history.latest_changes = list(_changes(normalize(changed), normalize(body)))
+    history.review(normalize(changed), road, lambda: None, pytest.fail, pytest.fail)
+    revised = plan(changed, road)
+    history.finish(revised, 1.)
+    report = revised['algorithm']['history']
+    assert report['latest_input_changes'] == ['订单件数或出货仓变化', '报价或区域附加费变化']
+    assert report['saved_fee_difference'] == '-52.50'
+    assert report['delta_latest'] is report['delta_latest_verified'] is report['delta_verified'] is None
+
+
+def test_repriced_latest_is_separate_from_saved_fee():
+    body, road, history, _ = example()
+    road.matrix['1','0']['meters'] = 120000
+    history.review(normalize(body), road, lambda: None, lambda row: None, pytest.fail)
+    history.finish(history.best, 1.)
+    report = history.best['algorithm']['history']
+    assert report['latest_verified_fee'] == '130.00'
+    assert report['saved_fee_difference'] == '-10.00' and report['delta_latest_verified'] == '-30.00'
+
+
+def test_incomplete_reference_export_shows_only_subtotal():
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from app.plan_export import export_xlsx
+    body, road = problem(n=2, cars=1, capacity=1, common=None)
+    for t in body['tasks']:
+        t.update(code=t['id'], name=t['id'])
+    result = plan(body, road, [('V0',['0'])])
+    result['road_source'] = 'DRIVING'
+    doc = dict(input=body, result=result, delivery_date=body['delivery_date'], version=1,
+               id='p', status='DRAFT', content_hash='example', input_hash='example',
+               snapshot_id='s', input_changed=False)
+    wb = load_workbook(BytesIO(export_xlsx(doc)))
+    summary = dict(wb['版本与汇总'].values)
+    assert summary['已核算小计（元，费用不完整）'] == '10.00'
+    assert '驾车参考费用（元）' not in summary and '总费用（元）' not in summary

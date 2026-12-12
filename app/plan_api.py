@@ -7,10 +7,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api import ApiError, Identity, authenticated, database, event
-from app.models import InputSnapshot, PlanningJob, PlanVersion
+from app.models import InputSnapshot, PlanningJob, PlanVersion, now
 from app.plan_export import export_xlsx
 from app.plan_service import append_version
-from app.planning_execution import admit
+from app.planning_execution import admit, expire_queued
 from app.plan_queries import detail, expect_head, job_detail, job_view, recent_jobs, progress_page, verified_body, version_page
 from app.planning_budget import (DEFAULT_MANUAL_BUDGET_SECONDS, DEFAULT_PLANNING_BUDGET_SECONDS,
                                  MAX_PLANNING_BUDGET_SECONDS, PLANNING_BUDGET_OPTIONS,
@@ -132,6 +132,8 @@ def create_job(payload:NewJob,request:Request,identity:Identity=Depends(authenti
     if payload.parent_id:
         parent=get_plan(db,payload.parent_id)
         if parent.snapshot_id!=snapshot.id: raise ApiError(422,'SNAPSHOT_MISMATCH','调整必须使用原方案冻结输入；更新输入请重新规划。')
+    # The request already holds the same writer lock as claim().
+    expire_queued(db)
     active=db.scalar(select(func.count()).select_from(PlanningJob).where(PlanningJob.status.in_(['QUEUED','RUNNING'])))
     if active>=4: raise ApiError(409,'PLANNING_BUSY','已有4个待完成任务，请稍后重试。')
     if db.scalar(select(PlanningJob.id).where(PlanningJob.delivery_date==snapshot.delivery_date,PlanningJob.group_id==snapshot.group_id,PlanningJob.status.in_(['QUEUED','RUNNING']))):
@@ -178,6 +180,9 @@ def cancel_job(job_id:str,identity:Identity=Depends(authenticated),db:Session=De
     if not job: raise ApiError(404,'JOB_NOT_FOUND','规划任务不存在。')
     if job.status in ['QUEUED','RUNNING']:
         job.cancel_requested=True
+        if job.status == 'QUEUED':
+            job.status, job.finished_at = 'CANCELLED', now()
+            job.error_code, job.error_message = 'CANCELLED', '排队任务已取消，未保存新方案。'
         event(db,identity.account.id,'PLANNING_CANCEL_REQUESTED',job.id,'请求停止规划任务')
     view = job_view(db, job)
     db.commit()

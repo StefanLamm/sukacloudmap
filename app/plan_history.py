@@ -16,10 +16,10 @@ from app.route_verification import complete, recipe, replay, result_rank
 from app.routing_engine import normalize
 
 
-def _diff(current, prior, dispatched=None):
+def _changes(current, prior, dispatched=None):
     """Compare normalized business fields, ignoring descriptions and audit metadata."""
     if current['delivery_date'] != prior['delivery_date']:
-        return '配送日发生变化'
+        yield '配送日发生变化'
     for group, fields, reason in (
         ('warehouses', ('longitude', 'latitude', 'crs', 'earliest_departure_at'), '仓库位置或发车时间变化'),
         ('vehicles', ('warehouse_id', 'max_pieces', 'available', *PROFILE), '当日可用车辆、容量或车型变化'),
@@ -35,8 +35,11 @@ def _diff(current, prior, dispatched=None):
         ids = dispatched if group == 'vehicles' and dispatched is not None else left.keys() | right.keys()
         if any(i not in left or i not in right or any(
                 left[i].get(key) != right[i].get(key) for key in fields) for i in ids):
-            return reason
-    return None
+            yield reason
+
+
+def _diff(current, prior, dispatched=None):
+    return next(_changes(current, prior, dispatched), None)
 
 
 def _compatible_parts(data, old, routes):
@@ -99,11 +102,16 @@ def load_history(db, job, snapshot, body):
             return doc
     history = History(headers, read)
     latest = max(headers, key=lambda h: h['version'], default=None)
+    if latest:
+        history.latest_same_snapshot = latest['snapshot_id'] == snapshot.id
     if latest and not latest.get('integrity_error'):
         try:
             doc = read(latest)
             result = doc['result']
-            if (result.get('fees_complete') and 'total_fee' in result
+            if not history.latest_same_snapshot:
+                history.latest_changes = list(_changes(normalize(body), normalize(doc['input'])))
+            if (not latest.get('unassigned_count') and not latest.get('blocking_issue_count')
+                    and result.get('fees_complete') and 'total_fee' in result
                     and {'dedicated_fee', 'common_fee'} <= result['check'].keys()):
                 history.latest_fee = result['total_fee']
                 if latest['snapshot_id'] == snapshot.id:
@@ -119,9 +127,13 @@ class History:
         self.read = read
         self.latest_version = max((h['version'] for h in headers), default=None)
         self.latest_fee = self.latest_result = None
+        self.latest_same_snapshot = None
+        self.latest_changes = []
         self.best = self.best_version = None
         self.versions = [
-            {'version': h['version'], 'saved_fee': h.get('total_fee'), 'verified_fee': None,
+            {'version': h['version'], 'saved_fee': (None if h.get('unassigned_count') or h.get('blocking_issue_count')
+                                                   or h.get('integrity_error') else h.get('total_fee')),
+             'verified_fee': None,
              'status': 'SKIPPED', 'reason': '复核时间不足或任务提前停止'}
             for h in headers]
         self.fragments = 0
@@ -211,11 +223,19 @@ class History:
         verified = max(first, elapsed(self.first_verified or instant))
         algorithm['first_verified_total_wait_seconds'] = verified
         algorithm['first_history_match_total_wait_seconds'] = max(verified, elapsed(self.first_match)) if self.first_match else None
+        latest_verified = next((item['verified_fee'] for item in self.versions
+                                if item['version'] == self.latest_version and item['status'] == 'VERIFIED'), None)
         algorithm['history'] = {
             'latest_version': self.latest_version, 'latest_fee': self.latest_fee,
+            'latest_same_snapshot': self.latest_same_snapshot,
+            'latest_input_changes': self.latest_changes,
+            'latest_verified_fee': latest_verified,
+            'delta_latest_verified': _fee_delta(current, latest_verified),
+            'saved_fee_difference': _fee_delta(current, self.latest_fee),
             'verified_min_fee': minimum, 'verified_min_version': self.best_version,
             'current_fee': current, 'adopted_version': adopted,
-            'delta_latest': _fee_delta(current, self.latest_fee), 'delta_verified': _fee_delta(current, minimum),
+            'delta_latest': (_fee_delta(current, self.latest_fee) if self.latest_same_snapshot is not False else None),
+            'delta_verified': _fee_delta(current, minimum),
             'eligible': len(self.versions), 'submitted': counts['VERIFIED'] + counts['FAILED'],
             'verified': counts['VERIFIED'], 'skipped': counts['SKIPPED'], 'failed': counts['FAILED'],
             'partial': counts['VERIFIED'] != len(self.versions), 'compatible_fragments': self.fragments,

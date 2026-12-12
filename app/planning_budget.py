@@ -1,5 +1,8 @@
 """One budget policy for admission, job status and the worker deadline."""
 
+from collections import deque
+
+
 PLANNING_BUDGET_OPTIONS = ((1000, '基础规划'), (2000, '进阶规划'), (3000, '复杂规划'))
 DEFAULT_PLANNING_BUDGET_SECONDS = PLANNING_BUDGET_OPTIONS[0][0]
 DEFAULT_MANUAL_BUDGET_SECONDS = 300
@@ -35,26 +38,36 @@ class RoundAllocator:
         self.rows = {key: dict(rounds=0, gain=0., seconds=0., valid=0, seen=0, missing=0)
                      for key in profiles}
         self.stagnation = 0
+        self.windows = {key: deque(maxlen=4) for key in self.rows}
+        self.last_used = dict.fromkeys(self.rows, 0)
+        self.total = 0
 
     @staticmethod
     def evidence(row):
         rate = row['gain'] / max(.01, row['seconds'])
         yield_rate = row['valid'] / max(1, row['seen'])
         missing = row['missing']
-        score = (rate + yield_rate) / (1 + missing / max(1, row['rounds']))
+        score = rate  # verified savings per second, no mixing units
         return dict(gain_per_second=round(rate, 6), valid_candidate_rate=round(yield_rate, 6),
                     road_failures=missing, rounds=row['rounds'], score=round(score, 6))
 
     def choose(self, remaining, count, complete):
-        evidence = {f'{p}/{m}': self.evidence(row) for (p, m), row in self.rows.items()}
+        evidence = {f'{p}/{m}': dict(self.evidence(row), recent_rounds=len(self.windows[p, m]))
+                    for (p, m), row in self.rows.items()}
         unseen = next((key for key, row in self.rows.items() if not row['rounds']), None)
         if unseen:
             key, reason = unseen, 'EXPLORE' if complete else 'FIRST_COMPLETE'
             duration = min(remaining / count, 20. if complete else 45.)
         else:
-            key = max(self.rows, key=lambda item: (
-                self.evidence(self.rows[item])['score'], -self.rows[item]['rounds']))
+            def priority(item):
+                row = self.evidence(self.rows[item])
+                return (row['score'], row['valid_candidate_rate'], -row['road_failures'],
+                        -self.last_used[item])
+            key = max(self.rows, key=priority)
             reason = 'MARGINAL_GAIN' if complete else 'FIRST_COMPLETE'
+            if self.total % (len(self.rows) + 1) == 0:
+                key = min(self.last_used, key=self.last_used.get)
+                reason = 'REVISIT'
             duration = min(remaining, remaining / count * 1.5)
             if complete and self.stagnation >= 2 * len(self.rows):
                 reason, duration = 'STAGNATION_TO_SELECTION', 0.
@@ -63,10 +76,12 @@ class RoundAllocator:
 
     def observe(self, key, seconds, gain, added, attempts, failures):
         row = self.rows[key]
+        self.total += 1
+        self.last_used[key] = self.total
         row['rounds'] += 1
-        row['seconds'] += max(0., seconds)
-        row['gain'] += max(0., gain)
-        row['valid'] += max(0, added)
-        row['seen'] += max(added, attempts, 0)
-        row['missing'] += max(0, failures)
+        window = self.windows[key]
+        window.append(dict(seconds=max(0., seconds), gain=max(0., gain), valid=max(0, added),
+                           seen=max(added, attempts, 0), missing=max(0, failures)))
+        for metric in window[-1]:
+            row[metric] = sum(sample[metric] for sample in window)
         self.stagnation = 0 if gain > 0 else self.stagnation + 1

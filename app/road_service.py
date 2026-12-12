@@ -129,6 +129,24 @@ def _coalesce(method):
     return segment
 
 
+def _timed_io(method):
+    """Measure the union of HTTP dispatch, nested pacing and retry waits."""
+    @wraps(method)
+    def measured(self, *args, **kwargs):
+        with self._io_lock:
+            if not self._io_depth:
+                self._io_started = self.timer()
+            self._io_depth += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            with self._io_lock:
+                self._io_depth -= 1
+                if not self._io_depth:
+                    self._io_elapsed += max(0., self.timer() - self._io_started)
+    return measured
+
+
 class TruckRoad:
     def __init__(self, settings, call_limit=None, cache_get=None, cache_put=None, transport=None, cancelled=lambda: False, limiter=None,
                  *, production_planning=False, wall_deadline=None, network_control=None, timer=None,
@@ -191,8 +209,24 @@ class TruckRoad:
         self.check_network_control()
         return 6. if self.wall_deadline is None else min(6., max(.001, self.wall_deadline - self.timer()))
 
+    @property
+    def io_seconds(self):
+        # A heartbeat can sample us while the network call is still in flight.
+        with self._io_lock:
+            pending = max(0., self.timer() - self._io_started) if self._io_depth else 0.
+            return self._io_elapsed + pending
+
+    @io_seconds.setter
+    def io_seconds(self, value):
+        # Preserve the adapter interface for subclasses with their own transport.
+        if not hasattr(self, '_io_lock'):
+            self._io_lock = threading.Lock()
+            self._io_depth = 0
+        with self._io_lock:
+            self._io_elapsed = float(value)
+
+    @_timed_io
     def pace(self, service, *, retry=None, prepare_dispatch=None):
-        started=self.timer()
         try:
             self.check_network_control()
             if retry is not None:
@@ -214,9 +248,8 @@ class TruckRoad:
             if exc.code == 'CANCELLED':
                 raise RoadError('CANCELLED', '规划已取消') from None
             raise RoadError('ROAD_QPS_WAIT', '高德算路请求正在排队，请稍后重试，当前方案已保留') from None
-        finally:
-            self.io_seconds+=max(0.,self.timer()-started)
 
+    @_timed_io
     def _provider_get(self, service, endpoint, params):
         def before_dispatch(request):
             def prepare():
@@ -230,25 +263,19 @@ class TruckRoad:
             self._dispatch_peak = max(self._dispatch_peak, len(self._recent_dispatches))
             self.calls += 1
 
-        started = self.timer()
-        previous_io = self.io_seconds
+        # The worker closes its adapter on every exit; reuse that job's
+        # connections for routing. Standalone callers retain one-shot I/O.
+        client = self._http_client
+        if client is None:
+            client = httpx.Client(transport=self.transport, follow_redirects=False,
+                                  event_hooks={'request': [before_dispatch]})
+            if self.production_planning:
+                self._http_client = client
         try:
-            # The worker closes its adapter on every exit; reuse that job's
-            # connections for routing. Standalone callers retain one-shot I/O.
-            client = self._http_client
-            if client is None:
-                client = httpx.Client(transport=self.transport, follow_redirects=False,
-                                      event_hooks={'request': [before_dispatch]})
-                if self.production_planning:
-                    self._http_client = client
-            try:
-                return client.get(endpoint, params=params)
-            finally:
-                if self._http_client is None:
-                    client.close()
+            return client.get(endpoint, params=params)
         finally:
-            # HTTPX dispatch includes the limiter wait already charged by pace.
-            self.io_seconds = previous_io + max(0., self.timer() - started)
+            if self._http_client is None:
+                client.close()
 
     def close(self):
         if self._http_client is not None:
@@ -526,7 +553,8 @@ class DrivingRoad(TruckRoad):
         indexed = getattr(self, '_batch_receipt_indexing', None)
         if indexed is None:
             experiments = getattr(self, 'deep_experiments', None)
-            indexed = not self._batch_receipts and getattr(experiments, 'pyvrp_indexed_current_receipts', False)
+            indexed = not self._batch_receipts and (getattr(experiments, 'pyvrp_indexed_current_receipts', False)
+                                                    or getattr(experiments, 'current_receipts', False))
         packed = zlib.compress(json.dumps(item, separators=(',', ':')).encode(), level=1)
         if indexed:
             packed = _IndexedBatchReceipt(packed, provider_coordinate_key(provider_request['origin']),
@@ -535,9 +563,48 @@ class DrivingRoad(TruckRoad):
         self._batch_receipts[provider_key] = packed
         self._batch_receipt_indexing = indexed
 
+    def batch_metric(self, provider_key):
+        """Job-only scalar lookup. Never use graph hints or fall through to HTTP."""
+        if not self.fresh_only:
+            return None
+        row = self._batch_receipts.get(provider_key)
+        if row is None:
+            return None
+        if isinstance(row, _IndexedBatchReceipt):
+            metric = dict(meters=row.meters, seconds=row.seconds, received_at=row.received_at,
+                          evidence_hash=row.evidence_hash)
+        else:
+            # A resumed job may already have measurements before switches are installed.
+            item = self.batch_receipt(provider_key)
+            if not self.valid_reference(item, allow_expired=True):
+                return None
+            request = item['request']
+            if (request.get('source') != 'DRIVING' or request.get('endpoint') != DRIVING_ENDPOINT
+                    or request.get('strategy') != 32
+                    or content_hash(self.reference_request(request['origin'], request['destination'])) != provider_key):
+                return None
+            metric = {k: item[k] for k in ('meters', 'seconds', 'received_at', 'evidence_hash')}
+        if self.batch_started_at <= metric['received_at'] <= int(time.time()):
+            return metric
+        return None
+
+    def iter_batch_metrics(self, control=lambda: None):
+        """Stream a coordinate-free replay projection after all producers have stopped."""
+        if not self.fresh_only:
+            return
+        for key in self._batch_receipts:
+            control()
+            metric = self.batch_metric(key)
+            if metric is None:
+                raise ValueError('Invalid job-local driving measurement')
+            yield {'provider_key': key, **metric}
+
     def indexed_batch_receipts(self, control):
         """Read immutable same-job records, or request exact legacy fallback."""
         if not getattr(self, 'fresh_only', False):
+            return None
+        experiments = getattr(self, 'deep_experiments', None)
+        if experiments is not None and not getattr(experiments, 'pyvrp_indexed_current_receipts', False):
             return None
         if not self._batch_receipts:
             return ()
@@ -663,7 +730,7 @@ class DrivingRoad(TruckRoad):
                     raise RoadError('ROAD_API_ERROR', '驾车服务权限、额度或参数未通过校验')
                 path = payload['route']['paths'][0]
                 meters, seconds = float(path['distance']), float(path['cost']['duration'])
-                if not math.isfinite(meters) or not math.isfinite(seconds): raise ValueError()
+                if not math.isfinite(meters) or not math.isfinite(seconds) or min(meters, seconds) < 0: raise ValueError()
                 polyline = []
                 for step in path['steps']:
                     for point in str(step.get('polyline','')).split(';'):

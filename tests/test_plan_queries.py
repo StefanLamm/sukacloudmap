@@ -66,6 +66,8 @@ def test_version_page_reuses_snapshot_checks_and_preserves_total_head_and_offset
     client, _, _, store, *_ = basis
     snapshot = frozen(basis)
     ids = seed_versions(app, snapshot, 20)
+    with app.state.sessions() as db:
+        frozen_at = plan_queries.stamp(db.get(InputSnapshot, snapshot).created_at)
     group = create_group(client)
     manual(client, group, [{'store_id': store['id'], 'pieces': 9}])
     calls = []
@@ -80,6 +82,7 @@ def test_version_page_reuses_snapshot_checks_and_preserves_total_head_and_offset
         with app.state.sessions() as db, statements(db) as queries:
             page = plan_queries.version_page(db, DAY, None, offset, size)
         assert page['total'] == page['head_version'] == 20
+        assert all(r['snapshot_created_at'] == frozen_at for r in page['items'])
         assert [r['id'] for r in page['items']] == ids[::-1][offset:offset + size]
         assert all(not r['input_changed'] and r['total_fee'] == '15.75' for r in page['items'])
         assert sum('from input_snapshots' in q for q in queries) == int(offset < 20)

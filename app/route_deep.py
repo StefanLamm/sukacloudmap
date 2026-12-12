@@ -16,6 +16,7 @@ from app.api import ApiError
 from app.road_service import DrivingRoad
 from app.planning_budget import RoundAllocator, planning_wall_budget_seconds
 from app.planning_content import content_hash
+from app.route_job import SearchContext
 from app.route_metrics import evaluate_candidate
 from app.route_lower_bound import planning_cost_certificate
 from app.route_ortools import optimize_ortools
@@ -37,6 +38,7 @@ class _Budget:
             raise ValueError('Compute budget must be finite and nonnegative')
         self.road, self.seconds, self.cancelled = road, max(0., float(seconds)), cancelled
         self.started = time.monotonic()
+        self.search_reserve = 0.
         self.io_started = float(getattr(road, 'io_seconds', 0))
         self.wall_seconds = float(planning_wall_budget_seconds(self.seconds, wall_seconds))
         if getattr(road, 'wall_deadline', None) is not None:
@@ -57,6 +59,8 @@ class _Budget:
             raise StopSearch('CANCELLED')
         if self.elapsed() >= self.wall_seconds:
             raise StopSearch('WALL_BUDGET')
+        if self.search_reserve and self.elapsed() >= self.wall_seconds - self.search_reserve:
+            raise StopSearch('SEARCH_WALL_RESERVE')
         if compute and self.compute() >= self.seconds:
             raise StopSearch('TIME_BUDGET')
 
@@ -421,21 +425,36 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
     matrix_available = callable(getattr(road, 'known_segment', None))
     joint = matrix_available and getattr(settings, 'planning_joint_reoptimization', True)
     parallel = matrix_available and len(data['tasks']) > 8 and getattr(settings, 'planning_parallel_search', True)
-    switches = (DeepExperiments(fragment_merging=False, complete_assignment_pricing=False,
+    from app.route_prefix import quote_groups
+    km_groups = [key for key, ids in quote_groups(data)
+                 if len(ids) > 1 and data['tasks'][ids[0]]['quote']['mode'] == 'KM'
+                 and not data['tasks'][ids[0]]['quote'].get('region_surcharge')
+                 and any(v['available'] and v['warehouse_id'] == key[0]
+                         and v['max_pieces'] >= min(data['tasks'][i]['pieces'] for i in ids)
+                         for v in data['vehicles'].values())]
+    large_km = bool(km_groups) and ((not short_budget_profile and len(data['tasks']) > 8)
+                                     or (budget.seconds >= 90 and len(data['tasks']) >= 32))
+    switches = (DeepExperiments(incremental_pool=True, current_receipts=True,
+                               chain_scheduling=getattr(settings, 'planning_dynamic_edge_priority', True),
+                               adaptive_neighborhoods=joint,
+                               adaptive_expansion=not short_budget_profile and len(data['tasks']) > 8,
+                               parallel_refresh=parallel and large_km,
+                               fragment_merging=False, complete_assignment_pricing=False,
                                joint_reoptimization=joint, scalable_joint_search=joint,
                                parallel_search=parallel, candidate_retention='diversity' if parallel else 'first',
                                dynamic_edge_priority=getattr(settings, 'planning_dynamic_edge_priority', True),
                                stage_budget_reservation=joint, critical_edge_collection=True,
                                pyvrp_group_generation=short_budget_profile,
-                               early_km_group_search=basic_budget_profile,
-                               pyvrp_indexed_current_receipts=bool((short_budget_profile or basic_budget_profile) and use_live_batch
+                               early_km_group_search=basic_budget_profile or large_km,
+                               pyvrp_indexed_current_receipts=bool((short_budget_profile or basic_budget_profile or large_km) and use_live_batch
                                    and getattr(road, 'production_planning', False)
                                    and getattr(getattr(road, 'settings', None), 'road_calls_enabled', False)),
                                generation_selection_loop=(not short_budget_profile and len(data['tasks']) > 8))
                 if experiments is None else DeepExperiments.parse(experiments))
     diagnostics = SearchDiagnostics(budget, len(data['tasks'])) if switches.diagnostics else None
     notify = progress or (lambda value: None)
-    stages = []
+    context = SearchContext(budget, switches, data, road)
+    stages = context.stages
     parallel_details = {}
     parallel_orders = set()
     trace = getattr(road, 'route_stage_trace', None)
@@ -449,7 +468,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
     if max_recipes is not None and switches.candidate_retention != 'first':
         from app.route_retention import CandidateRetention
         retention = CandidateRetention(switches.candidate_retention, max_recipes, data=data,
-                                       control=budget.control)
+                                       control=budget.control, early_dedup=switches.incremental_pool)
     previous_observer = getattr(road, 'candidate_observer', None)
     had_observer = hasattr(road, 'candidate_observer')
     current_progress = {'stage': 'MULTI_START', 'round_index': 0, 'round_total': 0,
@@ -482,7 +501,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
     optional_candidate_count = 0
     previous_job_attributes = {name: (hasattr(road, name), getattr(road, name, None))
                                for name in ('search_diagnostics', 'deep_experiments',
-                                            'priced_candidate_observer', 'deadline_limited_candidates')}
+                                            'priced_candidate_observer', 'deadline_limited_candidates', 'flush_candidates')}
     eligible_count = sum(bool(task['signature']) and any(
         car['available'] and car['warehouse_id'] == task['warehouse_id']
         and car['max_pieces'] >= task['pieces'] for car in data['vehicles'].values())
@@ -506,6 +525,8 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
 
     prior_network_control = getattr(road, 'network_control', None)
     final_wall_reserve = min(180., budget.wall_seconds * .20) if use_live_batch else 0.
+
+    budget.search_reserve = final_wall_reserve
 
     def search_time_guard():
         if use_live_batch and budget.elapsed() >= budget.wall_seconds - final_wall_reserve:
@@ -564,10 +585,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
             prior(spec)
 
     def flush_observations():
-        if retention is not None:
-            retention.flush()
-            observed.clear()
-            observed.update(retention.entries)
+        context.merge(observed, retention, current_progress.get('optimization_phase') or current_progress['stage'])
         if trace is not None:
             for spec in observed.values():
                 trace.route('DEEP_RETAINED', spec, compute_seconds=budget.compute())
@@ -619,16 +637,20 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
                                'elapsed_seconds': details['elapsed_seconds'], 'details': details})
             raise
         keep(strengthened)
+        if switches.incremental_pool and not interrupted():
+            flush_observations()
         optional_candidate_count += details.get('candidate_count', 0)
         stages.append({'stage': stage, 'total_fee': strengthened['total_fee'],
                        'elapsed_seconds': details['elapsed_seconds'], 'details': details})
-        if details.get('stop_reason') in {'CANCELLED', 'WALL_BUDGET'}:
+        if details.get('stop_reason') in {'CANCELLED', 'WALL_BUDGET', 'SEARCH_WALL_RESERVE'}:
             # Protect the already checked whole-day improvement before obeying
             # the original stop. Logging must never resume a cancelled phase.
             budget.control()
             raise StopSearch(details['stop_reason'])
 
-    def run_pyvrp_group(placement='AFTER_SELECTION', seconds=PYVRP_GROUP_SECONDS):
+    attempted_groups = set()
+
+    def run_pyvrp_group(placement='AFTER_SELECTION', seconds=PYVRP_GROUP_SECONDS, attempt=0, prize=100):
         nonlocal optional_candidate_count
         stage = 'PYVRP_GROUP_GENERATION'
         before = best_complete or best
@@ -655,13 +677,21 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
             emit({'stage': 'COLUMN_SELECTION', 'optimization_phase': stage,
                   'message': '正在按相容报价组生成线路并复核整单费用'})
             options = {'require_connection': True} if placement != 'AFTER_SELECTION' else {}
+            if attempt:
+                options.update(visited=attempted_groups, extended=seconds > PYVRP_GROUP_SECONDS,
+                               prize_percent=prize)
             proposal, details = improve(body, road, before,
-                seconds=seconds, seed=seed, control=phase_control, cancelled=cancelled, **options)
+                seconds=seconds, seed=(int(seed) + attempt * 104729) % 2147483647,
+                control=phase_control, cancelled=cancelled, **options)
+            if details.get('group_hash'):
+                attempted_groups.add(details['group_hash'])
             # Commit a checked improvement to the in-memory incumbent before
             # polling again. Worker publication still enforces the hard wall.
             if Decimal(proposal['total_fee']) < Decimal(before['total_fee']) and complete(data, proposal):
                 keep(proposal)
             phase_control()
+            if switches.incremental_pool:
+                flush_observations()
         except StopSearch as exc:
             details = getattr(exc, 'pyvrp_tail_diagnostics', details)
             details.update(skipped=False, stop_reason=exc.reason)
@@ -681,10 +711,11 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
 
     group_seconds_left = PYVRP_GROUP_SECONDS
     early_group_attempted = False
+    group_supported = True
     retry_group_after_selection = False
 
     def try_early_group(placement):
-        nonlocal early_group_attempted, retry_group_after_selection, group_seconds_left
+        nonlocal early_group_attempted, retry_group_after_selection, group_seconds_left, group_supported
         if not switches.early_km_group_search or early_group_attempted or best_complete is None:
             return
         early_group_attempted = True
@@ -693,12 +724,48 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
         # If initial discovery has not connected any stores, the regular rounds
         # may acquire new directions. Share the same fixed allowance on retry.
         group_seconds_left = max(0., group_seconds_left - (budget.elapsed() - started))
+        group_supported = details['stop_reason'] not in {
+            'NO_ELIGIBLE_KM_GROUP', 'UNSUPPORTED_ROAD', 'CURRENT_MEASUREMENTS_REQUIRED',
+            'PYVRP_UNAVAILABLE', 'PYVRP_VERSION_MISMATCH', 'PYVRP_UNSUPPORTED_INPUT'}
         retry_group_after_selection = details['stop_reason'] in {
             'NO_MEASURED_DIRECTIONS', 'NO_MEASURED_CONNECTION', 'SCOPE_INCUMBENT_NOT_MEASURED'}
+
+    def run_parallel(details, refresh=False):
+        nonlocal optional_candidate_count
+        from app.route_parallel import collect_parallel
+        emit({'stage': 'MULTI_START', 'optimization_phase': 'PARALLEL_SEARCH',
+              'message': '正在并行生成线路并按本轮道路核价'})
+        phase = {'stage': 'PARALLEL_REFRESH' if refresh else 'PARALLEL_SEARCH', 'details': details,
+                 'before_fee': best_complete['total_fee'] if best_complete else None}
+        stages.append(phase)
+        def parallel_control():
+            budget.control()
+            search_time_guard()
+        try:
+            # Account for matrix construction and three spawn imports on
+            # large days. All processes still debit the original 64% slice.
+            startup = min(eligible_count * .01, budget.seconds * .16)
+            specs = collect_parallel(data, road,
+                seconds=max(0., min(20., max(budget.seconds * .08, startup), budget.seconds * (.75 if refresh else .64) - budget.compute(),
+                                    budget.wall_seconds - budget.elapsed() - final_wall_reserve)),
+                seed=(seed + 999983 if refresh else seed), control=parallel_control, best=best_complete, publish=keep,
+                requested=getattr(settings, 'planning_parallel_workers', 3), details=details)
+            for spec in specs:
+                observe(spec)
+                parallel_orders.add(tuple(spec['task_ids']))
+            flush_observations()
+            optional_candidate_count += details.get('priced', 0)
+        finally:
+            phase.update(elapsed_seconds=details.get('elapsed_seconds', 0.),
+                         after_fee=best_complete['total_fee'] if best_complete else None)
+            phase['fee_reduction'] = (str(Decimal(phase['before_fee']) - Decimal(phase['after_fee']))
+                                      if phase['before_fee'] and phase['after_fee'] else None)
 
     # Each source run uses the current job's isolated road object. No shared
     # Settings or module-global algorithm functions are changed between seeds.
     road.candidate_observer = observe
+    if switches.incremental_pool:
+        road.flush_candidates = flush_observations
     needs_prices = (callable(getattr(road, 'candidate_stream_observer', None)) or
                     callable(previous_job_attributes['priced_candidate_observer'][1]))
     road.priced_candidate_observer = observe_priced if needs_prices else None
@@ -789,35 +856,11 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
                        'elapsed_seconds': macro_details['elapsed_seconds'], 'details': macro_details})
         try_early_group('AFTER_COLD_SEED')
         if switches.parallel_search and eligible_count:
-            from app.route_parallel import collect_parallel
-            emit({'stage': 'MULTI_START', 'optimization_phase': 'PARALLEL_SEARCH',
-                  'message': '正在并行生成线路并按本轮道路核价'})
-            phase = {'stage': 'PARALLEL_SEARCH', 'details': parallel_details,
-                     'before_fee': best_complete['total_fee'] if best_complete else None}
-            stages.append(phase)
-            def parallel_control():
-                budget.control()
-                search_time_guard()
-            try:
-                # Account for matrix construction and three spawn imports on
-                # large days. All processes still debit the original 64% slice.
-                startup = min(eligible_count * .01, budget.seconds * .16)
-                specs = collect_parallel(data, road,
-                    seconds=max(0., min(20., max(budget.seconds * .08, startup), budget.seconds * .64 - budget.compute(),
-                                        budget.wall_seconds - budget.elapsed() - final_wall_reserve)),
-                    seed=seed, control=parallel_control, best=best_complete, publish=keep,
-                    requested=getattr(settings, 'planning_parallel_workers', 3), details=parallel_details)
-                for spec in specs:
-                    observe(spec)
-                    parallel_orders.add(tuple(spec['task_ids']))
-                flush_observations()
-                optional_candidate_count += parallel_details.get('priced', 0)
-            finally:
-                phase.update(elapsed_seconds=parallel_details.get('elapsed_seconds', 0.),
-                             after_fee=best_complete['total_fee'] if best_complete else None)
-                phase['fee_reduction'] = (str(Decimal(phase['before_fee']) - Decimal(phase['after_fee']))
-                                          if phase['before_fee'] and phase['after_fee'] else None)
-        search_allowance = budget.seconds * .64
+            context.snapshot_count = context.direction_count()
+            run_parallel(parallel_details)
+        rotate_km = (switches.early_km_group_search and switches.adaptive_neighborhoods
+                     and group_supported and large_km and len(data['tasks']) >= 32 and best_complete is not None)
+        search_allowance = budget.seconds * (.38 if rotate_km else .64)
         planned_rounds = max(4, min(128, int(ceil(search_allowance / 45)))) if eligible_count else 0
         profiles = [('HYBRID', 1), ('GUIDED_LOCAL_SEARCH', 4), ('ALNS', 1),
                     ('HYBRID', 1), ('GUIDED_LOCAL_SEARCH', 1), ('SIMULATED_ANNEALING', 1.5)]
@@ -839,9 +882,12 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
                 if seconds <= .001:
                     stages.append({'stage': 'BUDGET_REALLOCATION', 'details': decision, 'elapsed_seconds': 0.})
                     break
-                previous_count, previous_seen = len(observed), observation_count
+                previous_count, previous_seen = context.entered_orders, observation_count
                 previous_failures = getattr(road, 'failures', 0)
                 had_complete = best_complete is not None
+            seconds = min(seconds, budget.wall_seconds - budget.elapsed() - final_wall_reserve)
+            if seconds <= .001:
+                break
             if profile not in {'HYBRID', 'ALNS'}:
                 seconds = min(30., seconds)
             # One cold native first solution can explore beyond the checked
@@ -885,14 +931,47 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
                     'candidate_count': result.get('algorithm', {}).get('candidate_count', 0)}
             if allocator:
                 item['allocation'] = decision
+                item['new_retained_orders'] = context.entered_orders - previous_count
                 allocator.observe((profile, multiplier), item['elapsed_seconds'],
                                   float(item['fee_reduction']) if had_complete else 0.,
-                                  len(observed) - previous_count, observation_count - previous_seen,
+                                  context.entered_orders - previous_count, observation_count - previous_seen,
                                   getattr(road, 'failures', 0) - previous_failures)
             rounds.append(item)
             stages.append(item)
             try_early_group('AFTER_FIRST_COMPLETE_ROUND')
             budget.control()
+        if switches.parallel_refresh and switches.parallel_search and eligible_count:
+            reason = context.refresh_reason(final_wall_reserve)
+            if reason == 'CONNECTED_KM_GROWTH':
+                run_parallel({'trigger': reason}, refresh=True)
+            else:
+                stages.append({'stage': 'PARALLEL_REFRESH', 'elapsed_seconds': 0.,
+                               'details': {'skipped': True, 'stop_reason': reason}})
+        if rotate_km:
+            # Revisit a different group or seed after new roads. Keep this inside
+            # the original search allocation, including generation and repricing.
+            until = min(budget.seconds * .72, budget.compute() + min(180., budget.seconds * .32))
+            # Give each additional compatible quote one turn, then prioritize
+            # the largest common-fee exposure. Limit unproductive restarts.
+            stale = 0
+            # Small perturbations affect native proposals only. All acceptances
+            # still use the untouched common prices and exact physical routes.
+            weights = (100, 105, 95, 100, 90, 110, 85, 115)
+            for attempt in range(1, min(16, len(km_groups) + len(weights))):
+                left = until - budget.compute()
+                if left < 5. or budget.wall_seconds - budget.elapsed() - final_wall_reserve < 5.:
+                    break
+                explore = attempt < len(km_groups)
+                seconds = min(left, 10. if explore else min(42., max(20., budget.seconds * .03)))
+                details = run_pyvrp_group('AFTER_ROAD_GROWTH', seconds, attempt,
+                                          100 if explore else weights[(attempt - 1) % len(weights)])
+                if not explore:
+                    stale = 0 if details.get('stop_reason') == 'ACCEPTED_STRICT_WHOLE_FEE_GAIN' else stale + 1
+                    if stale >= len(weights):
+                        break
+                if details.get('stop_reason') in {'UNSUPPORTED_ROAD', 'NO_ELIGIBLE_KM_GROUP',
+                                                  'INSUFFICIENT_PHASE_BUDGET', 'NO_COMPLETE_INCUMBENT'}:
+                    break
         emit({'stage': 'COLUMN_SELECTION', 'message': '正在比较配送方案总费用'})
         search_time_guard()
         flush_observations()
@@ -904,7 +983,8 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
             trace.mark('DEEP_RETAINED', status='COMPLETE', scope='PRE_COLUMN_SELECTION_CURRENT_RUN')
             trace.mark('COMPLETE_PROTECTED', status='COMPLETE', scope='PRE_COLUMN_SELECTION_CURRENT_RUN')
         from app.route_columns import select_portfolio
-        remaining = max(0., budget.seconds * .83 - budget.compute())
+        remaining = max(0., min(budget.seconds * .83 - budget.compute(),
+                                 budget.wall_seconds - budget.elapsed() - final_wall_reserve))
         before = time.monotonic()
         selection_compute_before = budget.compute()
         selection_before_fee = (best_complete or best)['total_fee']
@@ -927,6 +1007,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
                 road.call_limit = old_call_limit
         if parallel_details:
             parallel_details['entered_selector'] = pooled.get('algorithm', {}).get('parallel_orders_in_model', 0)
+        selection_orders = context.orders
         keep(pooled)
         stages.append({'stage': 'COLUMN_SELECTION', 'elapsed_seconds': round(time.monotonic() - before, 4),
                        'compute_seconds': round(budget.compute() - selection_compute_before, 4),
@@ -940,12 +1021,14 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
         stages.append({'stage': 'SMALL_GROUP_INTENSIFICATION', 'total_fee': strengthened['total_fee'],
                        'elapsed_seconds': small_details['elapsed_seconds'], 'details': small_details})
         budget.control()
+        if switches.incremental_pool:
+            flush_observations()
         if switches.joint_reoptimization:
             emit({'stage': 'COLUMN_SELECTION', 'optimization_phase': 'JOINT_REOPTIMIZATION',
                   'message': '正在联合比较相关线路与共配费用'})
             run_optional_refinement('joint', 'JOINT_REOPTIMIZATION')
             budget.control()
-        if switches.quote_group_rotation or switches.generation_selection_loop or switches.gain_time_allocation:
+        if switches.quote_group_rotation or switches.generation_selection_loop or switches.gain_time_allocation or switches.adaptive_expansion:
             emit({'stage': 'COLUMN_SELECTION', 'optimization_phase': 'CANDIDATE_EXPANSION',
                   'message': '正在生成并比较新的线路组合'})
             run_optional_refinement('cycles', 'CANDIDATE_EXPANSION')
@@ -954,12 +1037,30 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
                 run_pyvrp_group(seconds=group_seconds_left)
         elif switches.pyvrp_group_generation and not switches.early_km_group_search:
             run_pyvrp_group()
+        if switches.incremental_pool:
+            budget.control()
+            flush_observations()
+            # Live driving has its own sealed receipt selector. Offline matrices
+            # need an equivalent final chance to combine post-selection orders.
+            remaining = min(15., budget.seconds * .96 - budget.compute(),
+                            budget.wall_seconds - budget.elapsed() - final_wall_reserve)
+            if (matrix_available and not use_live_batch and remaining >= .25
+                    and best_complete and context.orders - selection_orders):
+                started = budget.elapsed()
+                refreshed = select_portfolio(body, road, [best_complete], seconds=remaining,
+                    candidate_recipes=chain(macro_recipes, observed.values()),
+                    complete_recipes=complete_allocations, cancelled=interrupted)
+                keep(refreshed)
+                stages.append({'stage': 'FINAL_POOL_SELECTION', 'elapsed_seconds': round(budget.elapsed() - started, 6),
+                               'total_fee': best_complete['total_fee'], 'details': refreshed.get('algorithm', {})})
+                flush_observations()
     except StopSearch as exc:
         stopped = exc.reason
         if trace is not None:
             for stage in ('DEEP_OBSERVED','DEEP_RETAINED','COMPLETE_PROTECTED'):
                 trace.mark(stage, status='INTERRUPTED', reason=exc.reason, scope='CURRENT_RUN')
     finally:
+        budget.search_reserve = 0.
         if use_live_batch:
             road.network_control = prior_network_control
         if reserve_calls:
@@ -976,7 +1077,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
         for name, (existed, value) in previous_job_attributes.items():
             if existed:
                 setattr(road, name, value)
-            else:
+            elif hasattr(road, name):
                 delattr(road, name)
 
     # No historical lower quote is silently returned as a fresh result. A user
@@ -997,7 +1098,8 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
             raise ApiError(422, 'DEEP_NO_FEASIBLE_PLAN', '在时限内未找到覆盖全部门店的完整可行方案，未保存新方案。')
         live_driving = (isinstance(road, DrivingRoad) and road.call_limit != 0
                         and bool(getattr(road.settings, 'road_calls_enabled', False)))
-        if live_driving and chosen['routes']:
+        if live_driving and (chosen['routes'] or (switches.current_receipts and use_live_batch
+                             and context.direction_count() and observed)):
             emit({'stage': 'ROAD_VALIDATION', 'message': '正在复核所选线路与道路'})
             before = time.monotonic()
             qps = max(1, int(getattr(road.settings, 'road_qps', getattr(road.settings, 'amap_web_qps', 3))))
@@ -1019,7 +1121,8 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
                         budget.wall_seconds - budget.elapsed() - proof_reserve))),
                     complete_recipes=complete_allocations,
                     max_bridge_edges=None if getattr(road, 'production_planning', False) else bridge_limit,
-                    deadline_limited_candidates=deadline_limited_candidates)
+                    deadline_limited_candidates=deadline_limited_candidates,
+                    current_receipts=switches.current_receipts)
             except StopSearch as exc:
                 stopped = exc.reason
                 if exc.reason == 'WALL_BUDGET':
@@ -1064,7 +1167,7 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
         parallel_details['adopted'] = sum(tuple(r['task_ids']) in parallel_orders for r in chosen['routes'])
     for stage_name, enabled in [('PARALLEL_SEARCH', switches.parallel_search),
                                 ('JOINT_REOPTIMIZATION', switches.joint_reoptimization),
-                                ('CANDIDATE_EXPANSION', switches.quote_group_rotation or switches.generation_selection_loop or switches.gain_time_allocation),
+                                ('CANDIDATE_EXPANSION', switches.quote_group_rotation or switches.generation_selection_loop or switches.gain_time_allocation or switches.adaptive_expansion),
                                 ('CRITICAL_EDGE_COLLECTION', switches.critical_edge_collection),
                                 ('PYVRP_GROUP_GENERATION', switches.pyvrp_group_generation or switches.early_km_group_search)]:
         if not any(row['stage'] == stage_name for row in stages):
@@ -1081,7 +1184,15 @@ def optimize_deep(body, road, budget_seconds=300, seed=0, cancelled=lambda: Fals
          'limit': max_recipes, 'generated_observations': observation_count,
          'duplicate_observations': duplicate_observations, 'retained_candidates': len(observed),
          'capacity_rejected_observations': dropped_observations, 'flush_seconds': 0.})
+    retention_details.update(context.counts(chosen))
     retention_details['protected_complete_allocations'] = len(complete_allocations)
+    retention_details['unprocessed_at_stop'] = len(retention.pending) if retention else 0
+    if context.archive and not interrupted():
+        def trace_control():
+            budget.control()
+            if budget.wall_seconds - budget.elapsed() <= 2:
+                raise StopSearch('ARCHIVE_RESERVE')
+        context.record('finish', road, chosen, stages, trace_control)
     if diagnostics is not None:
         diagnostics.validation = {'before_fee': before_validation_fee, 'after_fee': chosen['total_fee'],
             'fee_increase': str(Decimal(chosen['total_fee']) - Decimal(before_validation_fee)),
@@ -1143,9 +1254,11 @@ def _optional_refinement(data, road, incumbent, budget, seed, cancelled, method,
     switches = DeepExperiments.parse(vars(raw_switches) if raw_switches is not None and not isinstance(raw_switches, (dict, DeepExperiments)) else raw_switches)
     reserved = switches.stage_budget_reservation and (
         switches.joint_reoptimization or switches.quote_group_rotation or
-        switches.generation_selection_loop or switches.gain_time_allocation)
+        switches.generation_selection_loop or switches.gain_time_allocation or switches.adaptive_expansion)
     ceiling = .95 if reserved else .83
     available = max(0., budget.seconds * ceiling - budget.compute())
+    if available:
+        available = min(available, max(0., budget.wall_seconds - budget.elapsed() - budget.search_reserve))
     seconds = (available if reserved and method == 'cycles' else
                min(240. if reserved else 60., budget.seconds * .15, available))
     details = {'before_fee': incumbent['total_fee'], 'after_fee': incumbent['total_fee'],
@@ -1164,6 +1277,10 @@ def _optional_refinement(data, road, incumbent, budget, seed, cancelled, method,
     global_stop = None
     try:
         search = JointSearch(data, road, seconds, seed, cancelled, incumbent)
+        search.job_budget_seconds = budget.seconds
+        if budget.search_reserve:
+            search.wall_limit = min(search.wall_limit, max(0., budget.wall_seconds - budget.elapsed()
+                                                           - budget.search_reserve))
         local_control = search.control
         def control():
             budget.control()
@@ -1211,7 +1328,7 @@ def _optional_refinement(data, road, incumbent, budget, seed, cancelled, method,
         if isinstance(attached, dict):
             details.update(attached)
         details.update(skipped=False, stop_reason=exc.reason)
-        if exc.reason in {'CANCELLED', 'WALL_BUDGET'}:
+        if exc.reason in {'CANCELLED', 'WALL_BUDGET', 'SEARCH_WALL_RESERVE'}:
             global_stop = exc
     finally:
         if capped:

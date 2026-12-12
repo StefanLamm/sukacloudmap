@@ -37,7 +37,7 @@ def test_batch_dedup_admits_late_unique_routes_without_callback_pruning():
     pool = CandidateRetention('batch_dedup', limit=2)
     for row in [spec('a'), spec('a'), spec('b'), spec('c')]:
         pool.observe(row)
-    assert not pool.entries and len(pool.pending) == 4
+    assert not pool.entries and len(pool.pending) == 3
     assert pool.counts['flushes'] == 0
     assert pool.values() == [spec('b'), spec('c')]
     assert pool.diagnostics()['duplicate_observations'] == 1

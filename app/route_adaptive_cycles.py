@@ -1,5 +1,5 @@
 """Optional candidate expansion after finite-pool selection, on known roads."""
-from collections import defaultdict
+from collections import defaultdict, deque
 from decimal import Decimal
 import math
 import time
@@ -24,7 +24,15 @@ def expand_candidate_cycles(search, *, quote_rotation=False, selection_loop=Fals
         if task['signature']:
             groups[task['warehouse_id'], task['signature']].append(task_id)
     ordered = sorted(groups, key=lambda key: (-sum(search.common_cost[i] for i in groups[key]), key))
+    adaptive = getattr(getattr(search.road, 'deep_experiments', None), 'adaptive_expansion', False)
+    if adaptive:
+        quote_rotation = selection_loop = True
+        # Give every warehouse/quote a turn, including small groups. An
+        # unrestricted model can also free a car for a different quote.
+        ordered.sort(key=lambda key: not search.tasks[groups[key][0]]['quote']['mode'].startswith('KM'))
     group_actions = ordered if quote_rotation else [None]
+    if adaptive and len(ordered) > 1:
+        group_actions = [*ordered, None]
     actions = [(group, variant) for group in group_actions
                for variant in (range(3) if gain_allocation else (0,))]
     diagnostics = {'method': 'CANDIDATE_EXPANSION_CYCLES', 'before_fee': before_fee,
@@ -37,10 +45,40 @@ def expand_candidate_cycles(search, *, quote_rotation=False, selection_loop=Fals
         return diagnostics
     stats = {action: {'runs': 0, 'gain': 0., 'seconds': 0.} for action in actions}
     original_pack = search.pack
+    original_control = search.control
+    reserve = min(12., search.remaining() * .2) if adaptive else 0.
+    stale = dirty = 0
+    any_changes = False
+    recent = deque(maxlen=max(9, 3 * len(group_actions)))
+    diagnostics.update(adaptive_expansion=adaptive, tail_reserve_seconds=round(reserve, 6),
+                       intermediate_selections=0, final_selection=None)
+
+    def generation_control():
+        original_control()
+        if search.remaining() <= reserve:
+            raise StopSearch('TAIL_RESERVE')
+
+    def select(final):
+        before = Decimal(search.best['total_fee'])
+        started_at = search.compute_elapsed()
+        if final:
+            original_pack(selection_share=.7)
+        else:
+            generation_control()
+            left = search.remaining()
+            if left - reserve <= .05:
+                raise StopSearch('TAIL_RESERVE')
+            original_pack(cost_only=True, selection_share=min(.1, (left - reserve) / left))
+        return {'compute_seconds': round(search.compute_elapsed() - started_at, 6),
+                'fee_reduction': str(before - Decimal(search.best['total_fee'])),
+                'details': dict(search.pack_diagnostics[-1]) if search.pack_diagnostics else {}}
+
     # Native generation is charged to this host's compute deadline. Selection
     # only sees genuinely new identities; the same optimal pool is not solved
     # again in a loop merely to consume the remaining allowance.
     seen = set(search.memo)
+    if adaptive:
+        search.control = generation_control
     try:
         for index in range(max_cycles):
             search.control()
@@ -49,7 +87,17 @@ def expand_candidate_cycles(search, *, quote_rotation=False, selection_loop=Fals
             if not selection_loop and not gain_allocation and index >= len(actions):
                 break
             unexplored = [action for action in actions if stats[action]['runs'] == 0]
-            if gain_allocation and not unexplored:
+            if adaptive:
+                # Rotate groups before changing the generator. On a recent
+                # win replay that method once, then resume exploration.
+                pass_index, slot = divmod(index, len(group_actions))
+                group = group_actions[slot]
+                variant = pass_index % 3
+                if pass_index >= 3 and slot == 0 and stale == 0 and recent:
+                    group, variant = max(recent, key=lambda item: item[2])[0:2]
+                action = group, variant
+                stats.setdefault(action, {'runs': 0, 'gain': 0., 'seconds': 0.})
+            elif gain_allocation and not unexplored:
                 total = sum(row['runs'] for row in stats.values())
                 def score(action):
                     row = stats[action]
@@ -88,7 +136,7 @@ def expand_candidate_cycles(search, *, quote_rotation=False, selection_loop=Fals
                             row['changed_pool_columns'] += 1
                         search.quick_exchange(candidate)
             try:
-                duration = min(3., max(.05, search.remaining() * .5))
+                duration = min(3., max(.05, (search.remaining() - reserve) * .5))
                 assignment_options={}
                 if getattr(getattr(search.road,'deep_experiments',None),'complete_assignment_pricing',False):
                     from app.route_assignment_pricing import assignment_callback
@@ -99,7 +147,7 @@ def expand_candidate_cycles(search, *, quote_rotation=False, selection_loop=Fals
                     (search.seed + (index + 1) * 31337) % 2147483647, search.cancelled,
                     vehicle_independent=True,
                     strategy=('GUIDED_LOCAL_SEARCH', 'SIMULATED_ANNEALING', 'TABU_SEARCH')[
-                        variant if gain_allocation else index % 3],
+                        variant if gain_allocation or adaptive else index % 3],
                     common_penalty_multiplier=(1, 2, .75, 4)[index % 4], on_batch=batch,
                     candidate_retention=getattr(getattr(search.road, 'deep_experiments', None),
                                                 'native_candidate_retention', 'first'),
@@ -108,9 +156,21 @@ def expand_candidate_cycles(search, *, quote_rotation=False, selection_loop=Fals
                     **({'candidate_stream_observer':search.road.native_candidate_stream_observer}
                        if getattr(search.road,'native_candidate_stream_observer',None) is not None else {}),
                     **assignment_options)
+                if row['routing'].get('stop_reason') == 'SEARCH_WALL_RESERVE':
+                    raise StopSearch('SEARCH_WALL_RESERVE')
                 if search.remaining() > .075:
                     batch(specs)
-                if row['changed_pool_columns'] and search.remaining() > .075:
+                if adaptive:
+                    if row['changed_pool_columns']:
+                        dirty += 1
+                        any_changes = True
+                    threshold = 2 if stale < 3 else 4
+                    if dirty >= threshold and index + 1 < max_cycles and search.remaining() > reserve + .1:
+                        row['selection'] = select(False)
+                        row['selection_runs'] = 1
+                        diagnostics['intermediate_selections'] += 1
+                        dirty = 0
+                elif row['changed_pool_columns'] and search.remaining() > .075:
                     original_pack()
                     row['selection_runs'] += 1
             except StopSearch as exc:
@@ -125,10 +185,33 @@ def expand_candidate_cycles(search, *, quote_rotation=False, selection_loop=Fals
                 stats[action]['runs'] += 1
                 stats[action]['gain'] += float(Decimal(prior_fee) - Decimal(search.best['total_fee']))
                 stats[action]['seconds'] += search.compute_elapsed() - prior_compute
+                if adaptive:
+                    any_changes |= bool(row['changed_pool_columns'])
+                    gain = float(row['fee_reduction'])
+                    stale = 0 if gain > 0 else stale + 1
+                    recent.append((group, variant, gain / max(.001, row['compute_seconds'])))
+                    row['stale_rounds'] = stale
+            if adaptive and (flush := getattr(search.road, 'flush_candidates', None)):
+                flush()
+            if adaptive and stale >= recent.maxlen:
+                diagnostics['stop_reason'] = 'STAGNATION'
+                break
     except StopSearch as exc:
         diagnostics['stop_reason'] = exc.reason
-        if exc.reason in {'CANCELLED', 'WALL_BUDGET'}:
+        if exc.reason in {'CANCELLED', 'WALL_BUDGET', 'SEARCH_WALL_RESERVE'}:
+            exc.candidate_expansion_diagnostics = diagnostics
             raise
+    finally:
+        search.control = original_control
+    if adaptive and any_changes and search.remaining() > .075:
+        try:
+            search.control()
+            diagnostics['final_selection'] = select(True)
+        except StopSearch as exc:
+            diagnostics['stop_reason'] = exc.reason
+            if exc.reason in {'CANCELLED', 'WALL_BUDGET', 'SEARCH_WALL_RESERVE'}:
+                exc.candidate_expansion_diagnostics = diagnostics
+                raise
     diagnostics.update(after_fee=search.best['total_fee'],
                        fee_reduction=str(Decimal(before_fee) - Decimal(search.best['total_fee'])),
                        elapsed_seconds=round(time.monotonic() - started, 6),

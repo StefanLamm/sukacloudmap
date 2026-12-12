@@ -157,7 +157,7 @@ class FrozenEvidenceRoad:
     adapter. It deliberately provides no HTTP client or credentials. Metric
     lookup can guide search; every accepted route receives full bound evidence.
     """
-    def __init__(self, path, *, cancelled=lambda: False, geometry_cache_size=96):
+    def __init__(self, path, *, cancelled=lambda: False, geometry_cache_size=96, load_hints=True):
         self.path = Path(path).resolve()
         self.connection = read_only(self.path)
         self.cancelled = cancelled
@@ -176,11 +176,12 @@ class FrozenEvidenceRoad:
             pass
         self.frozen_at = self.metadata.get('frozen_at', int(time.time()))
         self.route_seed_samples = {}
-        try:
-            for row in self.connection.execute('SELECT * FROM hints'):
-                self.route_seed_samples[row['evidence_hash']] = {'request': json.loads(row['request']), 'seconds': row['seconds']}
-        except sqlite3.OperationalError:
-            pass
+        if load_hints:
+            try:
+                for row in self.connection.execute('SELECT * FROM hints'):
+                    self.route_seed_samples[row['evidence_hash']] = {'request': json.loads(row['request']), 'seconds': row['seconds']}
+            except sqlite3.OperationalError:
+                pass
         self.geometry = OrderedDict()
         self._provider_lookup = {}
         self.geometry_cache_size = max(1, int(geometry_cache_size))

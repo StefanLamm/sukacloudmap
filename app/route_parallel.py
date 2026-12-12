@@ -1,6 +1,7 @@
 """Per-job, generation-scoped CPU workers. Only the parent owns the road adapter."""
 from collections import Counter
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from decimal import Decimal
 import hashlib
 import json
@@ -8,7 +9,6 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import sys
-from tempfile import gettempdir
 from time import monotonic, process_time
 from uuid import uuid4
 
@@ -51,42 +51,96 @@ def _resources():
     return cores, max(0, memory)
 
 
+# All processes of this OS user share one directory, independent of TMPDIR.
+# A lease is a held descriptor, never a PID or a stale file's existence.
+_coordinating = ContextVar('planning_coordinator', default=False)
+
+
+def _lock_root():
+    return Path('/tmp') / f'suka-search-{os.getuid()}'
+
+
+@contextmanager
+def _reservations():
+    import fcntl
+    root = _lock_root()
+    root.mkdir(mode=0o700, exist_ok=True)
+    if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+        raise OSError('Unsafe CPU lock directory')
+    with (root / 'admission.lock').open('a') as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        occupied = set()
+        for path in root.glob('*.lock'):
+            if path.name == 'admission.lock':
+                continue
+            with path.open('a') as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    occupied.add(path.name)
+        def acquire(stack, prefix, count):
+            for index in range(64):
+                if not count:
+                    return
+                name = f'{prefix}{index}.lock'
+                if name in occupied:
+                    continue
+                handle = stack.enter_context((root / name).open('a'))
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                count -= 1
+            if count:
+                raise OSError('No free CPU reservations')
+        jobs = sum(name.startswith('job-') for name in occupied)
+        yield jobs, len(occupied) - jobs, acquire
+
+
+@contextmanager
+def coordinator():
+    """Reserve one coordinator for the full claim, including serial phases."""
+    if _coordinating.get():
+        yield True
+        return
+    with ExitStack() as stack:
+        try:
+            with _reservations() as (jobs, children, acquire):
+                cores, memory = _resources()
+                # Always permit one serial job even on an undersized host.
+                allowed = not (jobs or children) or (
+                    jobs + children < min(cores, 64) and (jobs + 1) * 512 + children * 384 <= memory)
+                if allowed:
+                    acquire(stack, 'job-', 1)
+        except (OSError, ImportError, AttributeError):
+            # The DB admission limit still applies. No optional worker may start.
+            allowed = True
+            token = _coordinating.set('serial')
+        else:
+            token = _coordinating.set(allowed)
+        try:
+            yield allowed
+        finally:
+            _coordinating.reset(token)
+
+
 @contextmanager
 def _slots(requested, details):
-    """Advisory OS locks span web/worker processes and release on crash."""
-    import fcntl
-    cores, memory = _resources()
-    total = resource_limit(32, cores=cores, memory_mb=memory)
-    details.update(cores=cores, memory_mb=memory, solver_threads=1, host_slots=total)
     with ExitStack() as stack:
-        root = Path(gettempdir()) / f'suka-search-{os.getuid()}'
-        root.mkdir(mode=0o700, exist_ok=True)
-        if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
-            raise OSError('Unsafe CPU lock directory')
-        # Each concurrent coordinator holds one independent reservation.
-        # Update its fair share on admission, while existing workers keep
-        # their original leases. The host cap also applies across runtimes.
-        concurrent = 1
-        for n in range(total + 1):
-            handle = stack.enter_context((root / f'job-{n}.lock').open('a'))
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                concurrent += 1
-        requested = resource_limit(requested, cores=cores, memory_mb=memory, jobs=concurrent)
-        details.update(concurrent_jobs=concurrent, job_worker_limit=requested)
-        acquired = 0
-        for n in range(total):
-            if acquired == requested:
-                break
-            handle = stack.enter_context((root / f'{n}.lock').open('a'))
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                continue
-            acquired += 1
-        yield acquired
+        if _coordinating.get() == 'serial':
+            yield 0
+            return
+        with _reservations() as (jobs, children, acquire):
+            cores, memory = _resources()
+            if not _coordinating.get():
+                # Standalone callers have no outer runner lease.
+                jobs += 1
+                if jobs + children <= cores and jobs * 512 + children * 384 <= memory:
+                    acquire(stack, 'job-', 1)
+            share = resource_limit(requested, cores=cores, memory_mb=memory, jobs=jobs)
+            total = max(0, min(32, cores - jobs, (memory - jobs * 512) // 384))
+            granted = max(0, min(share, total - children))
+            details.update(cores=cores, memory_mb=memory, solver_threads=1, host_slots=total,
+                           concurrent_jobs=jobs, job_worker_limit=share, busy_workers=children)
+            acquire(stack, '', granted)
+        yield granted
 
 
 def _metric(road, left, right):

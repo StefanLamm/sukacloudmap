@@ -22,6 +22,7 @@ from app.config import Settings
 from app.source_provenance import app_source_inventory, write_build_manifest, collect_source_provenance
 from scripts.backup_sqlite import backup
 from scripts.runtime_isolation import runtime_roots, runtime_workspace
+from scripts.runtime_preflight import stage_committed
 
 
 def private_json(path, value):
@@ -146,7 +147,7 @@ def write_test_config(target, stable_config):
     return Path(source.database)
 
 
-def check_existing_runtime(target):
+def check_existing_runtime(target, source_root=None):
     """Run before copying source/config so an old lock cannot be overwritten first."""
     for relative in ('data', 'data/external-test', 'data/external-test/settings.json', 'data/reference-graph.db', '.env', '.venv', 'frontend', 'frontend/dist', 'requirements.lock', 'source-manifest.json'):
         path = target / relative
@@ -160,7 +161,7 @@ def check_existing_runtime(target):
         raise RuntimeError('测试道路参考图不能共用硬链接文件。')
     if (target / '.venv').exists():
         lock = target / 'requirements.lock'
-        if not lock.is_file() or lock.read_bytes() != (ROOT / 'requirements.lock').read_bytes():
+        if not lock.is_file() or lock.read_bytes() != ((source_root or ROOT) / 'requirements.lock').read_bytes():
             raise RuntimeError('依赖锁已变化，请准备新的独立Python依赖后重试。')
 
 
@@ -176,11 +177,22 @@ def _prepare(*, committed_only=False):
         for entry in tree.decode().split('\0'):
             if entry:
                 meta, name = entry.split('\t', 1)
+                if meta.split()[0] not in ('100644', '100755'):
+                    raise RuntimeError('源文件清单含链接或非普通文件：' + name)
                 blobs[name] = meta.split()[2]
         files = blobs.keys()
     else:
         listing = ['git', 'ls-files', '-c', '-o', '--exclude-standard', '-z']
         files = subprocess.check_output(listing, cwd=ROOT).decode().split('\0')
+    if committed_only:
+        with tempfile.TemporaryDirectory(prefix='suka-build-') as folder:
+            source_root = Path(folder).resolve()
+            report = stage_committed(ROOT, source_root, blobs, commit)
+            return _install(source_root, commit, files, committed_only, report)
+    return _install(ROOT, commit, files, committed_only, {})
+
+
+def _install(source_root, commit, files, committed_only, report):
     workspace = runtime_workspace(ROOT)
     roots = runtime_roots(workspace)
     if roots is None:
@@ -189,7 +201,27 @@ def _prepare(*, committed_only=False):
     target = roots.get('test_root', workspace / 'data/runtimes/test-working')
     if target == stable or target.is_symlink():
         raise RuntimeError('测试目录不能与稳定目录相同或使用链接。')
-    check_existing_runtime(target)
+    check_existing_runtime(target, source_root)
+    previous = target / 'source-manifest.json'
+    previous_files = json.loads(previous.read_text()).get('files', {}) if previous.exists() else {}
+    if committed_only:
+        for name in set(files) | set(previous_files):
+            path = target / name
+            if (not path.is_relative_to(target) or path.resolve() != path or path.is_symlink()
+                    or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))):
+                raise RuntimeError('快照代码不能使用链接或无效路径：' + name)
+        for folder in ('app', 'migrations', 'frontend/src', 'frontend/public'):
+            directory = target / folder
+            if directory.is_symlink():
+                raise RuntimeError('快照代码不能使用链接。')
+            for item in directory.rglob('*'):
+                if item.is_symlink():
+                    raise RuntimeError('快照代码不能使用链接。')
+                if not item.is_file() or '__pycache__' in item.parts:
+                    continue
+                relative = item.relative_to(target).as_posix()
+                if relative not in files and relative not in previous_files:
+                    raise RuntimeError('测试快照存在残留文件：' + relative)
     # A stopped listener alone is insufficient: a tunnel may still be starting.
     for name in ('test', 'test-external'):
         record = workspace / 'data/managed-services' / (name + '.json')
@@ -212,7 +244,7 @@ def _prepare(*, committed_only=False):
             raise RuntimeError('测试端口仍被占用，请检查后再准备。')
         if result != errno.ECONNREFUSED:
             raise RuntimeError('无法确认测试端口空闲，请检查本机网络访问权限后重试。')
-    if not (ROOT / 'frontend/dist/index.html').is_file():
+    if not (source_root / 'frontend/dist/index.html').is_file():
         raise RuntimeError('请先测试并构建当前 test 前端。')
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     (target / 'data').mkdir(mode=0o700, exist_ok=True)
@@ -226,7 +258,9 @@ def _prepare(*, committed_only=False):
         target / 'data/reference-graph.db')
     hashes = {}
     for name in filter(None, files):
-        path = ROOT / name
+        if name == '.env.example':
+            continue
+        path = source_root / name
         if not path.is_file():
             if committed_only:
                 raise RuntimeError('已提交的源码文件不可用：' + name)
@@ -240,22 +274,10 @@ def _prepare(*, committed_only=False):
                 or (destination.exists() and (not destination.is_file() or destination.stat().st_nlink != 1))):
             raise RuntimeError('快照代码不能使用链接。')
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if committed_only:
-            # Check the same bytes we install, even if a concurrent edit followed git status.
-            content = path.read_bytes()
-            digest = hashlib.new('sha1' if len(commit) == 40 else 'sha256')
-            digest.update(f'blob {len(content)}\0'.encode())
-            digest.update(content)
-            if digest.hexdigest() != blobs[name]:
-                raise RuntimeError('源码与提交不一致：' + name)
-            destination.write_bytes(content)
-            shutil.copystat(path, destination)
-        else:
-            shutil.copy2(path, destination)
+        shutil.copy2(path, destination)
         hashes[name] = hashlib.sha256(destination.read_bytes()).hexdigest()
-    previous = target / 'source-manifest.json'
-    if previous.exists():
-        for name in json.loads(previous.read_text()).get('files', {}):
+    if previous_files:
+        for name in previous_files:
             path = target / name
             if name not in hashes and path.resolve().is_relative_to(target) and not name.startswith(('data/', '.env', '.venv/')):
                 path.unlink(missing_ok=True)
@@ -264,7 +286,7 @@ def _prepare(*, committed_only=False):
     dist = target / 'frontend/dist'
     if dist.exists():
         shutil.rmtree(dist)
-    shutil.copytree(ROOT / 'frontend/dist', dist)
+    shutil.copytree(source_root / 'frontend/dist', dist)
     (target / '.cache').mkdir(exist_ok=True)
     shutil.copy2(ROOT / '.cache/cloudflared', target / '.cache/cloudflared')
     external = target / 'data/external-test'
@@ -275,7 +297,11 @@ def _prepare(*, committed_only=False):
     # bytes independently, including stale Python modules not tracked by Git.
     if (target / 'app').is_dir():
         with tempfile.TemporaryDirectory(dir=target) as folder:
-            manifest = write_build_manifest(ROOT, Path(folder) / 'manifest.json')
+            manifest = write_build_manifest(source_root, Path(folder) / 'manifest.json')
+        if committed_only:
+            # Every staged file was verified against git ls-tree before installation.
+            manifest.update(commit=commit, source_matches_commit=True,
+                            commit_attestation_reason='VERIFIED_STAGED_GIT_BLOBS')
         if committed_only and (manifest['commit'] != commit
                 or app_source_inventory(target)['app_file_hashes'] != manifest['app_file_hashes']):
             raise RuntimeError('测试快照与提交的后端源码不一致，请核对残留文件。')
@@ -285,7 +311,7 @@ def _prepare(*, committed_only=False):
     assets = {p.relative_to(dist).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
               for p in sorted(dist.rglob('*')) if p.is_file()}
     private_json(previous, {'branch': 'test', 'base_commit': commit, 'files': hashes,
-                            'committed_only': committed_only, 'frontend_dist': assets})
+                            'committed_only': committed_only, 'frontend_dist': assets, 'preflight': report})
     if 'test_root' not in roots:
         registry = workspace / 'data/runtime-isolation.json'
         private_json(registry, {**json.loads(registry.read_text()), 'test_root': str(target)})

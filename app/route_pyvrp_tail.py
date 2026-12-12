@@ -17,17 +17,18 @@ def _checked_assembly(result):
             and all(issue['code'] == 'DRIVING_REFERENCE' for issue in result['check']['issues']))
 
 
-def _compatible_groups(body, data, incumbent, group_facts, control):
+def _compatible_groups(body, data, incumbent, group_facts, control, visited=None):
     groups = defaultdict(set)
     for task_id, task in data['tasks'].items():
         quote = task['quote']
         if task['signature'] and quote and quote['mode'] == 'KM' and not quote.get('region_surcharge'):
             groups[task['warehouse_id'], task['signature']].add(task_id)
 
+    common = {row['task_id'] for row in incumbent['common']}
     def priority(key):
         cost = sum(Decimal(common_fee(data['tasks'][i]['pieces'], data['tasks'][i]['common_unit_price']) or '0')
-                   for i in groups[key])
-        return -cost, key
+                   for i in groups[key] & common)
+        return bool(visited and content_hash(key) in visited), -cost, -len(groups[key]), key
 
     common_ids = [row['task_id'] for row in incumbent['common']]
     task_key = 'store_id' if 'stores' in body else 'id'
@@ -228,12 +229,16 @@ def _measure(road, data, fresh, control):
     return _MeasuredRoad(road, metrics, receipt_keys, fresh), rows
 
 
-def improve(body, road, incumbent, *, seconds, seed, control, cancelled, require_connection=False):
+def improve(body, road, incumbent, *, seconds, seed, control, cancelled, require_connection=False,
+            visited=None, extended=False, prize_percent=100):
     """Return a strictly cheaper independently checked whole plan or its incumbent."""
     started = monotonic()
-    allowance = min(20., max(0., float(seconds))) if isfinite(seconds) else 0.
+    allowance = min(60. if extended else 20., max(0., float(seconds))) if isfinite(seconds) else 0.
     deadline = started + allowance
-    generation_deadline = started + min(8., allowance * .4)
+    # Preserve the original short slice. On a longer allocation, keep
+    # twelve seconds for finite-pool selection and proof, debit the rest to
+    # iterative group generation under the same absolute deadline.
+    generation_deadline = started + max(allowance * .4, allowance - 12.)
     details = {'before_fee': incumbent['total_fee'], 'after_fee': incumbent['total_fee'],
                'direct_fee_reduction': '0.00', 'skipped': True, 'candidate_count': 0,
                'measured_directions': 0, 'new_network_calls': 0, 'stop_reason': 'INSUFFICIENT_HEADROOM'}
@@ -277,12 +282,15 @@ def improve(body, road, incumbent, *, seconds, seed, control, cancelled, require
         if not complete(data, incumbent, generation_control):
             details['stop_reason'] = 'NO_COMPLETE_INCUMBENT'
             return incumbent, details
-        group = _compatible_groups(body, data, incumbent, group_facts, generation_control)
+        group = _compatible_groups(body, data, incumbent, group_facts, generation_control, visited)
         if group is None:
             details['stop_reason'] = 'NO_ELIGIBLE_KM_GROUP'
             return incumbent, details
         scoped_body, scoped, draft, outside, outside_common = group
+        member = next(iter(scoped['tasks'].values()))
         details.update(skipped=False, group_tasks=len(scoped['tasks']), group_vehicles=len(scoped['vehicles']),
+                       group_hash=content_hash((member['warehouse_id'], member['signature'])),
+                       proposal_prize_percent=prize_percent, generation_seed=seed,
                        frozen_outside_routes=len(outside))
         measured, rows = _measure(road, scoped, fresh, generation_control)
         details.update(measured_directions=len(rows), preparation_seconds=round(monotonic() - started, 6))
@@ -297,8 +305,9 @@ def improve(body, road, incumbent, *, seconds, seed, control, cancelled, require
                 details['stop_reason'] = 'NO_MEASURED_CONNECTION'
                 return incumbent, details
         generation_control()
+        options = {'prize_percent': prize_percent} if prize_percent != 100 else {}
         specs, native = generate(scoped, rows, seconds=generation_deadline - monotonic(), seed=seed,
-                                 control=checkpoint, absolute_deadline=generation_deadline)
+                                 control=checkpoint, absolute_deadline=generation_deadline, **options)
         details.update(native=native, generation_seconds=round(monotonic() - started, 6))
         checkpoint()
         proposals = {}
@@ -309,6 +318,12 @@ def improve(body, road, incumbent, *, seconds, seed, control, cancelled, require
                     and all(i in scoped['tasks'] for i in order)):
                 proposals.setdefault((vid, order), {'vehicle_id': vid, 'task_ids': list(order)})
         details['candidate_count'] = len(proposals)
+        if getattr(getattr(road, 'deep_experiments', None), 'incremental_pool', False):
+            observer = getattr(road, 'candidate_observer', None)
+            if observer:
+                for spec in proposals.values():
+                    checkpoint()
+                    observer(spec)
         if not proposals:
             details['stop_reason'] = (native['stop_reason'] if native['stop_reason'] != 'SEARCH_COMPLETED'
                                       else 'NO_NATIVE_PROPOSALS')

@@ -11,7 +11,7 @@ from sqlalchemy.orm import defer
 
 from app.api import ApiError, event
 from app.database import start_write
-from app.planning_execution import check_contract, packet, recover, POLICY
+from app.planning_execution import check_contract, identity, packet, recover, POLICY
 from app.models import PlanningExecution, PlanningProgress, Account, InputSnapshot, PlanningJob, PlanVersion, now
 from app.planning_content import content_fields, content_hash, encode
 from app.planning_inputs import input_context, snapshot_delivery_modes_current, snapshot_input_is_current
@@ -184,6 +184,8 @@ class PlanningRunner:
         self.claim_reporter = None
 
     def start(self):
+        if not self.settings.planning_max_concurrent_jobs:
+            return
         if self.thread and self.thread.is_alive():
             return
         self.stop_event.clear()
@@ -200,11 +202,15 @@ class PlanningRunner:
     def loop(self):
         while not self.stop_event.is_set():
             try:
-                job_id = self.claim()
-                if job_id:
-                    self.run(job_id)
-                else:
-                    self.stop_event.wait(.25)
+                if self.has_pending():
+                    from app.route_parallel import coordinator
+                    with coordinator() as available:
+                        if available and (job_id := self.claim()):
+                            self.run(job_id)
+                            if self.claim_reporter is not None and not self.stop_event.is_set():
+                                self.claim_reporter(None)
+                            continue
+                self.stop_event.wait(.25)
             except Exception as exc:
                 log.error('planning_worker_error exception_type=%s', type(exc).__name__)
                 self.stop_event.wait(.5)
@@ -227,18 +233,29 @@ class PlanningRunner:
                 & PlanningJob.cancel_requested.is_(False) & (PlanningJob.lease_until >= instant)
                 & (func.coalesce(generation, 0) == job_id.generation))
 
-    def claim(self):
-        def pending(instant):
-            return (PlanningJob.status == 'QUEUED') | self._expired(instant)
+    def _pending(self, instant):
+        return (PlanningJob.status == 'QUEUED') | self._expired(instant)
 
+    def _capacity(self, db, instant):
+        active = db.scalar(select(func.count()).select_from(PlanningJob).where(
+            PlanningJob.status == 'RUNNING', PlanningJob.lease_until >= instant))
+        return active < self.settings.planning_max_concurrent_jobs
+
+    def has_pending(self):
         with self.sessions() as db:
-            if db.scalar(select(PlanningJob.id).where(pending(now())).limit(1)) is None:
-                return None
+            instant = now()
+            return (db.scalar(select(PlanningJob.id).where(self._pending(instant)).limit(1))
+                    is not None and self._capacity(db, instant))
+
+    def claim(self):
         with self.sessions() as db:
             start_write(db, self.engine)
             instant = now()
+            # Serialize the capacity check with claim across all ASGI instances.
+            if not self._capacity(db, instant):
+                return None
             job = db.scalar(select(PlanningJob).options(defer(PlanningJob.request), defer(PlanningJob.result))
-                            .where(pending(instant)).order_by(PlanningJob.created_at, PlanningJob.id).limit(1))
+                            .where(self._pending(instant)).order_by(PlanningJob.created_at, PlanningJob.id).limit(1))
             if job is None:
                 return None
             state = db.get(PlanningExecution, job.id, options=[defer(PlanningExecution.checkpoint)])
@@ -267,7 +284,7 @@ class PlanningRunner:
             db.commit()
             self._claim = Lease(job.id, state.generation if state else 0)
             if self.claim_reporter is not None:
-                self.claim_reporter((job.id, self._claim.generation))
+                self.claim_reporter((job.id, self._claim.generation, state.deadline if state else None))
             return self._claim
 
     def _update_running(self, job_id, *, progress=None, checkpoint=None, meter=None):
@@ -399,7 +416,8 @@ class PlanningRunner:
                     raise ApiError(409, 'ACCOUNT_DISABLED', '发起账号已停用，未启动计算。')
                 snapshot = db.get(InputSnapshot, job.snapshot_id); body = verified_body(snapshot)
                 if execution:
-                    recovery = check_contract(execution, job, snapshot, payload, self.settings)
+                    producer = identity(job, snapshot, payload, self.settings)
+                    recovery = check_contract(execution, producer)
                 parent_result = incumbent_result = None
                 if job.kind == 'OPTIMIZE':
                     if not snapshot_input_is_current(db, snapshot, input_context(
@@ -452,20 +470,20 @@ class PlanningRunner:
                 road.plan_history = history
                 road.resume_result = None
                 available = compute_budget - previous_used
-                if execution and execution.generation > 1 and recovery is None:
+                if execution and execution.generation > 1:
                     def replay_guard():
                         wall_control()
                         if usage() >= compute_budget:
                             raise StopSearch('TIME_BUDGET')
                     road.resume_result, recovery = recover(
-                        execution, job, road, body, replay_guard)
+                        execution, job, road, body, replay_guard, producer, recovery)
                     replay_guard()
                     available = compute_budget - usage()
                 if execution:
                     def save_incumbent(incumbent):
                         wall_control()
                         try:
-                            self._update_running(job_id, checkpoint=packet(execution, incumbent), meter=meter)
+                            self._update_running(job_id, checkpoint=packet(execution, incumbent, producer), meter=meter)
                         except Exception as exc:
                             log.warning('planning_checkpoint_error exception_type=%s', type(exc).__name__)
                     road.save_incumbent = save_incumbent
@@ -478,8 +496,10 @@ class PlanningRunner:
                     deep_options['experiments'] = dict(test_experiments)
                     deep_options['deadline_limited_candidates'] = True
                 search_start_wait = wait_audit()['total_wait_elapsed_seconds']
-                result = optimize_deep(body, road, available, payload['seed'], cancelled,
-                                       **deep_options)
+                from app.planning_trace import job_trace
+                with job_trace(self.settings, job_id, execution.generation if execution else 0, body, road):
+                    result = optimize_deep(body, road, available, payload['seed'], cancelled,
+                                           **deep_options)
                 search_finished = time.monotonic()
                 algorithm = result.get('algorithm', {})
                 first = algorithm.get('diagnostics', {}).get('first_complete_elapsed_seconds')

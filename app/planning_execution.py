@@ -1,8 +1,11 @@
 """Frozen admission contract and fee-free checkpoints, scoped to one business DB."""
 import json
+import time
+
+from sqlalchemy import select, update
 
 from app.api import ApiError
-from app.models import PlanningExecution
+from app.models import PlanningExecution, PlanningJob
 from app.planning_budget import planning_wall_budget_seconds
 from app.planning_content import content_hash, encode
 from app.route_verification import complete, recipe, replay
@@ -31,16 +34,31 @@ def admit(job, snapshot, payload, settings):
                              compute_seconds=compute, identity_json=encode(identity(job, snapshot, payload, settings)))
 
 
-def packet(execution, result):
+def expire_queued(db):
+    """Release expired reservations before admission, under the claim writer lock."""
+    instant = time.time()
+    expired = select(PlanningExecution.job_id).where(
+        PlanningExecution.job_id == PlanningJob.id, PlanningExecution.deadline <= instant).exists()
+    queued = update(PlanningJob).where(PlanningJob.status == 'QUEUED')
+    # Also handle a cancellation pending from before the upgrade.
+    db.execute(queued.where(PlanningJob.cancel_requested.is_(True)).values(
+        status='CANCELLED', finished_at=int(instant), error_code='CANCELLED',
+        error_message='排队任务已取消，未保存新方案。'))
+    db.execute(queued.where(expired).values(
+        status='FAILED', finished_at=int(instant), error_code='WALL_BUDGET',
+        error_message='排队期间已到总等待截止时间，未新增业务方案。'))
+
+
+def packet(execution, result, producer):
     # Never persist a price or provider receipt as resumable evidence.
     data = dict(job=execution.job_id, generation=execution.generation,
-                identity=content_hash(execution.identity_json), allocation=recipe(result))
+                identity=content_hash(execution.identity_json), producer=content_hash(producer),
+                allocation=recipe(result))
     return encode({'data': data, 'digest': content_hash(data)})
 
 
-def check_contract(execution, job, snapshot, payload, settings):
+def check_contract(execution, current):
     expected = json.loads(execution.identity_json)
-    current = identity(job, snapshot, payload, settings)
     for key in ('input_hash', 'input_fingerprint', 'request_hash', 'seed', 'actor'):
         if current[key] != expected.get(key):
             raise ApiError(409, 'INPUT_CHANGED', '任务或冻结输入已改变，请重新提交。')
@@ -52,16 +70,18 @@ def check_contract(execution, job, snapshot, payload, settings):
     return None
 
 
-def recover(execution, job, road, body, control):
+def recover(execution, job, road, body, control, producer, changed):
     if not execution.checkpoint:
-        return None, 'COLD_RESTART'
+        return None, changed or 'COLD_RESTART'
     try:
         record = json.loads(execution.checkpoint)
         item = record['data']
         if (content_hash(item) != record['digest'] or item['job'] != job.id
                 or not 0 < item['generation'] < execution.generation
                 or item['identity'] != content_hash(execution.identity_json)):
-            return None, 'DISCARDED_CHECKPOINT_IDENTITY'
+            return None, changed or 'DISCARDED_CHECKPOINT_IDENTITY'
+        if item.get('producer') != content_hash(producer):
+            return None, changed or 'DISCARDED_CHECKPOINT_PRODUCER'
         control()
         data = normalize(body)
         result = replay(data, item['allocation'], road, control)
@@ -75,4 +95,4 @@ def recover(execution, job, road, body, control):
             raise
         return None, 'DISCARDED_ROAD_UNAVAILABLE'
     except (KeyError, TypeError, ValueError, ArithmeticError, IndexError):
-        return None, 'DISCARDED_CORRUPT_CHECKPOINT'
+        return None, changed or 'DISCARDED_CORRUPT_CHECKPOINT'
