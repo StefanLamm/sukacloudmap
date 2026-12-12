@@ -297,3 +297,11 @@ def test_external_readiness_uses_its_runtime_and_checks_actual_public_route(isol
 
     monkeypatch.setattr(manager.httpx, 'get', disconnected)
     assert manager.ready_url(service) is None
+
+
+@pytest.mark.parametrize('suffix', ['-wal', '-shm', '-journal'])
+def test_linked_sqlite_sidecars_are_rejected(isolated, suffix):
+    target = isolated.test / 'data' / ('application.db' + suffix)
+    target.symlink_to(isolated.stable / 'private')
+    with pytest.raises(RuntimeError, match='旁文件'):
+        validate_test_runtime(isolated.test, isolated.settings)

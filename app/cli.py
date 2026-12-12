@@ -16,6 +16,10 @@ def main():
     parser = argparse.ArgumentParser(description="苏咔云图数据库与内部管理员初始化")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("migrate", help="迁移数据库至当前版本")
+    backfill = commands.add_parser("backfill-summaries", help="分批校验并修复方案摘要，可安全重复执行")
+    backfill.add_argument("--after", default="")
+    backfill.add_argument("--jobs-after", default="")
+    backfill.add_argument("--batch-size", type=int, default=50)
     init = commands.add_parser("init-admin", help="创建首位管理员；不会覆盖现有账号")
     init.add_argument("--username", default="admin")
     init.add_argument("--display-name", default="系统管理员")
@@ -25,6 +29,21 @@ def main():
         migrate(engine)
         if args.command == "migrate":
             print("数据库迁移完成：" + SCHEMA_HEAD)
+            return
+        if args.command == "backfill-summaries":
+            from app.plan_summaries import backfill_batch, backfill_jobs_batch
+            if not 1 <= args.batch_size <= 500:
+                parser.error("每批应处理 1 至 500 个版本")
+            factory = session_factory(engine)
+            for name, run, cursor in (("plans", backfill_batch, args.after),
+                                      ("jobs", backfill_jobs_batch, args.jobs_after)):
+                while cursor is not None:
+                    with factory() as db:
+                        start_write(db, engine)
+                        report = run(db, cursor, args.batch_size)
+                        db.commit()
+                    print(name, report, flush=True)
+                    cursor = report["next_cursor"]
             return
         secret = os.environ.get("SUKA_BOOTSTRAP_PASSWORD")
         if not secret:

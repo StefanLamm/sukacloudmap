@@ -7,9 +7,10 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import defer
 
 from app.api import ApiError, stamp
-from app.models import InputSnapshot, PlanningJob, PlanVersion
+from app.models import InputSnapshot, PlanningJob, PlanningJobSummary, PlanningProgress, PlanVersion
+from app.plan_summaries import projection, checked_metrics, metrics, compact_algorithm
 from app.planning_budget import planning_wall_budget_seconds
-from app.planning_content import content_hash
+from app.planning_content import content_hash, fee_text
 from app.planning_inputs import input_context, snapshot_input_is_current
 
 
@@ -58,39 +59,82 @@ def _snapshot_states(db, ids, context):
     return states
 
 
-def _version_fields(row, result):
-    check = result['check']
-    references = sum(issue['code'] == 'DRIVING_REFERENCE' for issue in check['issues'])
+def _version_fields(row, values):
     return {
         'id': row.id, 'delivery_date': row.delivery_date, 'group_id': row.group_id, 'version': row.version,
         'parent_id': row.parent_id, 'snapshot_id': row.snapshot_id, 'status': row.status,
         'content_hash': row.content_hash, 'note': row.note, 'created_at': stamp(row.created_at),
-        'created_by': row.created_by_name, 'total_fee': result['total_fee'], 'valid': check['valid'],
-        'confirmable': result['confirmable'], 'blocking_issue_count': len(check['issues']) - references,
-        'reference_notice_count': references, 'unassigned_count': len(result['unassigned']),
-        'road_source': result['road_source'],
+        'created_by': row.created_by_name, 'total_fee': fee_text(values['total_cents']), **values,
     }
 
 
-def version_page(db, day, group_id, offset, limit):
+def _summaries(db, query, *, tolerate_damage=False):
+    rows = db.execute(query.options(defer(PlanVersion.content)))
+    # Bound memory even during the initial read before backfill, and avoid
+    # one deferred SELECT per legacy version.
+    for batch in rows.partitions(10):
+        checked = [(row, fingerprint, status, checked_metrics(row, summary, fingerprint, status))
+                   for row, summary, fingerprint, status in batch]
+        missing = [row.id for row, _, _, values in checked if values is None]
+        bodies = {}
+        if missing:
+            bodies = {r.id: r for r in db.execute(select(PlanVersion.id, PlanVersion.content_hash, PlanVersion.content)
+                                                   .where(PlanVersion.id.in_(missing)))}
+        for row, fingerprint, status, values in checked:
+            if values is None:
+                try:
+                    if not fingerprint or bodies[row.id].content_hash != row.content_hash:
+                        raise ValueError()
+                    values = metrics(verified_body(bodies[row.id])['result'])
+                except (ApiError, ValueError, KeyError, TypeError, AttributeError):
+                    if not tolerate_damage:
+                        raise ApiError(500, 'PLAN_INTEGRITY', '保存内容完整性检查失败，请联系管理员。')
+                    yield dict(id=row.id, version=row.version, snapshot_id=row.snapshot_id, integrity_error=True,
+                               valid=False, total_cents=None, total_fee=None, input_fingerprint=fingerprint,
+                               unassigned_count=None, blocking_issue_count=None, covered_count=None)
+                    continue
+            yield {**_version_fields(row, values), 'input_fingerprint': fingerprint, 'job_status': status}
+
+
+def history_candidates(db, day, group_id, snapshot_id):
+    """Price here is for screening only. Reprice before treating any plan as feasible."""
+    scope = (PlanVersion.delivery_date == day, PlanVersion.group_id == group_id)
+    return sorted(_summaries(db, projection(scope).execution_options(yield_per=50), tolerate_damage=True),
+                  key=lambda r: (r['snapshot_id'] != snapshot_id, r['total_cents'] is None,
+                                 bool(r['blocking_issue_count'] or r['unassigned_count']),
+                                 r['total_cents'], -r['version']))
+
+
+def reviewed_minimum(db, day, group_id, version):
+    """H belongs to one particular review, never the minimum across saved prices."""
+    scope = (PlanVersion.delivery_date == day, PlanVersion.group_id == group_id, PlanVersion.version == version)
+    item = next(_summaries(db, projection(scope)), None)
+    if item is None or item['verified_min_cents'] is None:
+        return None
+    return {'version': item['verified_min_version'], 'fee': fee_text(item['verified_min_cents'])}
+
+
+def version_page(db, day, group_id, offset, limit, *, before_version=None):
     context = input_context(db, day, group_id=group_id)
     scope = (PlanVersion.delivery_date == day, PlanVersion.group_id == group_id)
     total, latest = db.execute(select(func.count(), func.max(PlanVersion.version)).where(*scope)).one()
-    page = select(PlanVersion).where(*scope).order_by(PlanVersion.version.desc()).offset(offset).limit(limit)
-    # Plans embed their input and road evidence. Retain only the small summaries
-    # while traversing the page, then compare the distinct snapshots in one batch.
-    rows = db.scalars(page.execution_options(yield_per=5))
-    items = [_version_fields(row, verified_body(row)['result']) for row in rows]
+    page = projection(scope).order_by(PlanVersion.version.desc())
+    if before_version is not None:
+        page = page.where(PlanVersion.version < before_version)
+    else:
+        page = page.offset(offset)
+    items = list(_summaries(db, page.limit(limit)))
     states = _snapshot_states(db, {item['snapshot_id'] for item in items}, context)
     for item in items:
         item.update(states[item['snapshot_id']])
-    return {'items': items, 'total': total, 'head_version': latest or 0}
+    return {'items': items, 'total': total, 'head_version': latest or 0,
+            'next_before_version': items[-1]['version'] if len(items) == limit else None}
 
 
 def _metadata(db, row, body, context=None):
     context = context or input_context(db, row.delivery_date, group_id=row.group_id)
     states = _snapshot_states(db, {row.snapshot_id}, context)
-    return {**_version_fields(row, body['result']), **states[row.snapshot_id]}
+    return {**_version_fields(row, metrics(body['result'])), **states[row.snapshot_id]}
 
 
 def meta(db, row, context=None):
@@ -103,8 +147,39 @@ def detail(db, row):
 
 
 def _jobs_with_plan_id():
-    # One plan at most per job, enforced by the unique plan_versions.job_id.
-    return select(PlanningJob, PlanVersion.id).outerjoin(PlanVersion, PlanVersion.job_id == PlanningJob.id)
+    cache = PlanningJobSummary
+    missing = cache.job_id.is_(None)
+    cursor = (select(func.max(PlanningProgress.id)).where(PlanningProgress.job_id == PlanningJob.id)
+              .correlate(PlanningJob).scalar_subquery())
+    return (select(func.coalesce(cursor, 0).label('progress_cursor'),
+                   *(c for c in PlanningJob.__table__.columns if c.name not in ('request', 'result')),
+                   case((missing, PlanningJob.request), else_=cache.budget).label('request'),
+                   func.coalesce(cache.summary, PlanningJob.result).label('result'),
+                   PlanVersion.id.label('plan_id'))
+            .select_from(PlanningJob)
+            .outerjoin(PlanVersion, PlanVersion.job_id == PlanningJob.id)
+            .outerjoin(cache, cache.job_id == PlanningJob.id))
+
+
+def progress_page(db, job_id, after, limit=50):
+    events = PlanningProgress
+    # Read status and deltas from the same database snapshot. An empty page
+    # still carries completion/cancellation without reading either JSON body.
+    query = (select(PlanningJob.id, PlanningJob.status, PlanningJob.cancel_requested,
+                    PlanningJob.error_message, PlanVersion.id.label('plan_id'),
+                    events.id.label('cursor'), events.payload)
+             .select_from(PlanningJob)
+             .outerjoin(PlanVersion, PlanVersion.job_id == PlanningJob.id)
+             .outerjoin(events, (events.job_id == PlanningJob.id) & (events.id > after))
+             .where(PlanningJob.id == job_id).order_by(events.id).limit(limit + 1))
+    rows = db.execute(query).mappings().all()
+    if not rows:
+        raise ApiError(404, 'JOB_NOT_FOUND', '规划任务不存在。')
+    state = {k: v for k, v in rows[0].items() if k not in ('cursor', 'payload')}
+    items = [dict(cursor=e.cursor, progress=json.loads(e.payload)['_progress'])
+             for e in rows[:limit] if e.cursor is not None]
+    return {**state, 'items': items, 'server_now': stamp(epoch_now()), 'has_more': len(rows) > limit,
+            'cursor': items[-1]['cursor'] if items else after}
 
 
 def recent_jobs(db, day, group_id=None, *, active_only=False):
@@ -112,14 +187,14 @@ def recent_jobs(db, day, group_id=None, *, active_only=False):
     if active_only:
         query = query.where(PlanningJob.status.in_(('QUEUED', 'RUNNING')))
     query = query.order_by(PlanningJob.created_at.desc(), PlanningJob.id.desc()).limit(20)
-    return {'items': [_job_fields(job, plan_id) for job, plan_id in db.execute(query)]}
+    return {'items': [_job_fields(job, job.plan_id) for job in db.execute(query)]}
 
 
 def job_detail(db, job_id):
     row = db.execute(_jobs_with_plan_id().where(PlanningJob.id == job_id)).one_or_none()
     if row is None:
         raise ApiError(404, 'JOB_NOT_FOUND', '规划任务不存在。')
-    return _job_fields(*row)
+    return _job_fields(row, row.plan_id)
 
 
 def job_view(db, job):
@@ -144,7 +219,7 @@ def _job_fields(job, plan_id):
     result = json.loads(job.result) if job.result else None
     progress = result.get('_progress') if isinstance(result, dict) else None
     complete = isinstance(result, dict) and 'total_fee' in result and 'check' in result
-    if complete and result.get('algorithm', {}).get('mode') == 'DAILY_DEEP_PORTFOLIO':
+    if complete and (result.get('algorithm') or {}).get('mode') == 'DAILY_DEEP_PORTFOLIO':
         published=plan_id is not None and job.status in ('COMPLETED','CANCELLED')
         stage=('CANCELLED' if job.status == 'CANCELLED' else 'COMPLETE') if published else ('CANCELLED' if job.status=='CANCELLED' else 'FAILED')
         message=('已保留取消前的完整方案' if job.status == 'CANCELLED' else '深度规划已完成并保存') if published else '计算结果保留在任务中，未保存新方案'
@@ -160,6 +235,6 @@ def _job_fields(job, plan_id):
             'wall_budget_seconds':planning_wall_budget_seconds(compute_seconds, wall_seconds),
             'server_now': stamp(epoch_now()), 'created_at': stamp(job.created_at), 'started_at': stamp(job.started_at),
             'finished_at': stamp(job.finished_at), 'error_code': job.error_code, 'error_message': job.error_message,
-            'plan_id': plan_id, 'progress':progress,
+            'plan_id': plan_id, 'progress':progress, 'progress_cursor': getattr(job, 'progress_cursor', 0),
             'summary': {'total_fee': result['total_fee'], 'valid': result['check']['valid'],
-            'algorithm': result.get('algorithm')} if complete else None}
+            'algorithm': compact_algorithm(result.get('algorithm'))} if complete else None}

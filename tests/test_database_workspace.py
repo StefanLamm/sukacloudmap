@@ -83,3 +83,24 @@ def test_regular_checkout_and_private_snapshot_keep_local_layout(tmp_path):
     assert runtime_roots(root) is None
     snapshot = root / 'data/runtimes/test'
     assert runtime_workspace(snapshot) == snapshot
+
+
+@pytest.mark.parametrize('case', ['old', 'both_missing', 'linked', 'dangling'])
+def test_conflicting_or_missing_registries_do_not_reactivate_checkout(split, case):
+    checkout, storage = split
+    marker = checkout / 'data/runtime-isolation.json'
+    registry = storage / 'data/runtime-isolation.json'
+    if case == 'old':
+        old = checkout / 'data/runtimes/stable'
+        old.mkdir(parents=True)
+        marker.write_text(json.dumps({'stable_root': str(old)}))
+    elif case == 'both_missing':
+        marker.unlink()
+        registry.unlink()
+    elif case == 'linked':
+        marker.with_suffix('.copy').hardlink_to(marker)
+    else:
+        registry.unlink()
+        registry.symlink_to(storage / 'missing')
+    with pytest.raises(RuntimeError, match='未回退'):
+        service_root(checkout, 'main')

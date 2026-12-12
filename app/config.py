@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     amap_js_qps: int = Field(default=10, ge=1, le=10)
     truck_live_calls_enabled: bool = False
     truck_job_max_calls: int | None = Field(default=None, ge=0)
+    planning_worker_process: bool = True
+    planning_adaptive_budget: bool = True
+    planning_parallel_search: bool = True
+    planning_joint_reoptimization: bool = True
+    planning_dynamic_edge_priority: bool = True
+    planning_parallel_workers: int = Field(default=3, ge=1, le=16)
     planning_route_mode: Literal['TRUCK','DRIVING'] = 'TRUCK'
     planning_optimizer_profile: Literal['HYBRID','ALNS','V3_REFERENCE','GUIDED_LOCAL_SEARCH','SIMULATED_ANNEALING','TABU_SEARCH'] = 'HYBRID'
     planning_deep_experiments: dict[str, object] | None = None

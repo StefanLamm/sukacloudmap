@@ -10,7 +10,8 @@ from app.api import ApiError, Identity, authenticated, database, event
 from app.models import InputSnapshot, PlanningJob, PlanVersion
 from app.plan_export import export_xlsx
 from app.plan_service import append_version
-from app.plan_queries import detail, expect_head, job_detail, job_view, recent_jobs, verified_body, version_page
+from app.planning_execution import admit
+from app.plan_queries import detail, expect_head, job_detail, job_view, recent_jobs, progress_page, verified_body, version_page
 from app.planning_budget import (DEFAULT_MANUAL_BUDGET_SECONDS, DEFAULT_PLANNING_BUDGET_SECONDS,
                                  MAX_PLANNING_BUDGET_SECONDS, PLANNING_BUDGET_OPTIONS,
                                  default_wall_wait_policy, planning_wall_budget_seconds)
@@ -142,9 +143,12 @@ def create_job(payload:NewJob,request:Request,identity:Identity=Depends(authenti
         raise ApiError(422,'LIVE_CALLS_DISABLED','当前入口未开放实时道路刷新，可取消刷新选项后使用已有实路参考。')
     if s.road_calls_enabled and not s.amap_web_service_key:
         raise ApiError(422,'LIVE_KEY_MISSING','高德Web服务Key尚未配置。')
+    accepted = payload.model_dump()
+    accepted['wall_budget_seconds'] = planning_wall_budget_seconds(payload.budget_seconds, payload.wall_budget_seconds)
     job=PlanningJob(delivery_date=snapshot.delivery_date,group_id=snapshot.group_id,snapshot_id=snapshot.id,kind=payload.kind,
-                    request=encode(payload.model_dump()),created_by=identity.account.id,created_by_name=identity.account.display_name)
+                    request=encode(accepted),created_by=identity.account.id,created_by_name=identity.account.display_name)
     db.add(job);db.flush();event(db,identity.account.id,'PLANNING_JOB_CREATED',job.id,f'提交{snapshot.delivery_date}规划任务')
+    db.add(admit(job, snapshot, accepted, s))
     view = job_view(db, job)
     db.commit()
     return view
@@ -161,6 +165,13 @@ def read_job(job_id: str, identity: Identity = Depends(authenticated), db: Sessi
     return job_detail(db, job_id)
 
 
+@router.get('/jobs/{job_id}/progress')
+def read_progress(job_id: str, after: int = Query(0, ge=0, le=9223372036854775807),
+                  limit: int = Query(50, ge=1, le=100),
+                  identity: Identity = Depends(authenticated), db: Session = Depends(database)):
+    return progress_page(db, job_id, after, limit)
+
+
 @router.post('/jobs/{job_id}/cancel')
 def cancel_job(job_id:str,identity:Identity=Depends(authenticated),db:Session=Depends(database)):
     job=db.get(PlanningJob,job_id)
@@ -174,8 +185,8 @@ def cancel_job(job_id:str,identity:Identity=Depends(authenticated),db:Session=De
 
 
 @router.get('/days/{delivery_date}/plans')
-def versions(delivery_date:date,offset:int=Query(0,ge=0,le=2147483647),limit:int=Query(10,ge=1,le=100),group_id:str|None=Query(None,max_length=36),identity:Identity=Depends(authenticated),db:Session=Depends(database)):
-    return version_page(db, delivery_date.isoformat(), group_id, offset, limit)
+def versions(delivery_date:date,before_version:int|None=Query(None,ge=1,le=2147483647),offset:int=Query(0,ge=0,le=2147483647),limit:int=Query(10,ge=1,le=100),group_id:str|None=Query(None,max_length=36),identity:Identity=Depends(authenticated),db:Session=Depends(database)):
+    return version_page(db, delivery_date.isoformat(), group_id, offset, limit, before_version=before_version)
 
 
 @router.get('/plans/{plan_id}')

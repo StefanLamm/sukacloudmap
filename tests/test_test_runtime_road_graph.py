@@ -143,3 +143,19 @@ def test_enabled_missing_graph_stays_empty_until_fresh_evidence_is_stored(regist
     finally:
         road.close()
     assert not (env.stable / 'data/reference-graph.db').exists()
+
+
+def test_old_reference_ranks_only_and_never_counts_as_current(registered_runtime):
+    test = registered_runtime
+    vehicle, origin, destination = truck_data()
+    key, receipt = sample(age=7200, origin=origin, destination=destination)
+    raw_write(test.settings.amap_reference_graph_path, key, receipt)
+    road = DrivingRoad(test.settings, production_planning=True, fresh_only=True, limiter=NoWait(),
+        transport=httpx.MockTransport(lambda _: pytest.fail('ranking must not call provider')))
+    try:
+        assert road.ranking_hint(origin, destination) == receipt['meters']
+        assert road.ranking_hint(destination, origin) is None
+        assert road.known_segment(origin, destination) is None and road.batch_receipt(key) is None
+        assert road.stats()['job_measured_directions'] == road.calls == 0
+    finally:
+        road.close()

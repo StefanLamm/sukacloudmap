@@ -257,3 +257,35 @@ it.each([
  expect(line.textContent).toContain('首份完整候选用时 2秒');
  expect(line.textContent).toContain('本任务请求峰值 26 次/秒');
 });
+
+it('历史低价、复核范围、差额、道路状态与首解各自按本轮记录展示',async()=>{
+ const initial=mock.api.getMockImplementation()!;
+ const history={latest_version:3,latest_fee:'110.00',verified_min_fee:'70.00',verified_min_version:2,
+  current_fee:'70.00',delta_latest:'-40.00',delta_verified:'0.00',adopted_version:2,
+  eligible:3,submitted:3,verified:2,skipped:0,failed:1,partial:true,
+  versions:[{version:1,status:'FAILED',reason:'车辆已停用',saved_fee:'50.00',verified_fee:null}]};
+ const shown={...plan,result:{...result,algorithm:{...result.algorithm,history,
+  first_complete_total_wait_seconds:3,first_verified_total_wait_seconds:4}}};
+ mock.api.mockImplementation(async(path:string)=>path.includes('/plans?')?{items:[shown],total:1,head_version:1}:
+   path==='/planning/plans/P'?shown:initial(path));
+ render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
+ expect(await screen.findByText(/已复核范围内最低 V2/)).toBeTruthy();
+ for(const text of [/节省 ¥40.00/,/较复核基准 · 持平/,/车辆已停用/,/首次独立复核通过 4秒/,/首份完整候选用时 3秒/,/整单费用下界未取得/,/^全共配方案$/]){
+   expect(screen.getByText(text)).toBeTruthy();
+ }
+ expect(screen.queryByText('¥0.00')).toBeNull();
+});
+
+it('进度断线后从已确认游标续读，不再载入请求和结果详情',async()=>{
+ const {pollProgress}=await import('./plan-progress');
+ const job={id:'J',kind:'OPTIMIZE',status:'RUNNING',cancel_requested:false,error_message:null,plan_id:null,progress_cursor:7};
+ const signal=new AbortController().signal;
+ mock.api.mockRejectedValueOnce(new Error('断线'))
+  .mockResolvedValueOnce({...job,cursor:8,has_more:true,items:[{progress:{stage:'SAVING'}}]})
+  .mockResolvedValueOnce({...job,cursor:9,has_more:false,items:[{progress:{stage:'COMPLETE'}}]});
+ await expect(pollProgress(job,signal)).rejects.toThrow('断线');
+ const resumed=await pollProgress(job,signal);
+ expect(resumed.progress_cursor).toBe(9);
+ expect(resumed.progress?.stage).toBe('COMPLETE');
+ expect(mock.api.mock.calls.map(c=>c[0])).toEqual([7,7,8].map(n=>'/planning/jobs/J/progress?after='+n));
+});

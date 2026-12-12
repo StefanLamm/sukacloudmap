@@ -18,7 +18,7 @@ from test_route_deep import stub_rounds
     (300, 2, False), (300, 9, False), (300, 16, False),
     (599, 9, False), (600, 9, True), (1000, 9, True), (2000, 8, False), (2000, 9, True),
 ])
-def test_daily_default_disables_unadopted_stages_and_keeps_legacy_long_budget_loop(
+def test_daily_default_enters_joint_and_parallel_stages_and_keeps_long_budget_loop(
         monkeypatch, budget, task_count, expect_cycles, experiment_argument):
     # Generic tickets cover small and larger inputs plus both sides of the
     # existing loop thresholds; budgets are values, never actual sleep times.
@@ -51,7 +51,14 @@ def test_daily_default_disables_unadopted_stages_and_keeps_legacy_long_budget_lo
         lambda data, road, incumbent, *args: (incumbent, {'elapsed_seconds': 0., 'candidate_count': 0}))
 
     def joint(search, *, scalable):
-        raise AssertionError('The withdrawn joint group must not run by daily default')
+        assert scalable
+        events.append('joint')
+        return {'stop_reason': 'TEST_JOINT_ENTERED'}
+    def parallel(data, road, **kwargs):
+        events.append('parallel')
+        kwargs['details'].update(priced=0, elapsed_seconds=0.)
+        return []
+    monkeypatch.setattr('app.route_parallel.collect_parallel', parallel)
     monkeypatch.setattr('app.route_joint_reoptimization.reoptimize_joint_routes', joint)
 
     def cycles(search, *, quote_rotation, selection_loop, gain_allocation):
@@ -63,15 +70,17 @@ def test_daily_default_disables_unadopted_stages_and_keeps_legacy_long_budget_lo
 
     kwargs = {} if experiment_argument == 'omitted' else {'experiments': None}
     result = optimize_deep(body, road, budget, **kwargs)
-    assert events == ['critical_edges', 'legacy_common', 'legacy_compatible'] + (
+    assert events == ['critical_edges', 'legacy_common', 'legacy_compatible',
+                      *(['parallel'] if task_count > 8 else []), 'joint'] + (
         ['candidate_expansion'] if expect_cycles else [])
     assert body == original and complete(normalize(body), result)
     assert float(result['total_fee']) == task_count * 100 - 90 < float(baseline['total_fee'])
     assert sources and sources[0]['kwargs']['initial_result']['total_fee'] == baseline['total_fee']
     assert result['algorithm']['experiments'] == {
-        'diagnostics': True, 'candidate_retention': 'first', 'native_candidate_retention': 'first',
+        'diagnostics': True, 'candidate_retention': 'diversity' if task_count > 8 else 'first', 'native_candidate_retention': 'first',
         'complete_assignment_pricing': False, 'fragment_merging': False,
-        'joint_reoptimization': False, 'scalable_joint_search': False, 'stage_budget_reservation': False,
+        'joint_reoptimization': True, 'scalable_joint_search': True, 'stage_budget_reservation': True,
+        'parallel_search': task_count > 8, 'dynamic_edge_priority': True,
         'critical_edge_collection': True, 'quote_group_rotation': False, 'gain_time_allocation': False,
         'generation_selection_loop': expect_cycles, 'pyvrp_group_generation': budget < 600,
         'pyvrp_indexed_current_receipts': False,
@@ -83,8 +92,8 @@ def test_daily_default_disables_unadopted_stages_and_keeps_legacy_long_budget_lo
     assert seed['fragment_merging_skipped_reason'] == 'SWITCH_DISABLED'
     assert not seed['seed_accepted'] and seed['seed_complete']
     assert not stages['CRITICAL_EDGE_COLLECTION']['details']['skipped']
-    assert stages['JOINT_REOPTIMIZATION']['details']['stop_reason'] == 'SWITCH_DISABLED'
-    assert stages['JOINT_REOPTIMIZATION']['details']['skipped']
+    assert stages['JOINT_REOPTIMIZATION']['details']['stop_reason'] == 'TEST_JOINT_ENTERED'
+    assert not stages['JOINT_REOPTIMIZATION']['details']['skipped']
     assert stages['PYVRP_GROUP_GENERATION']['details']['stop_reason'] == (
         'UNSUPPORTED_ROAD' if budget < 600 or budget == 1000 else 'SWITCH_DISABLED')
     expansion = stages['CANDIDATE_EXPANSION']['details']

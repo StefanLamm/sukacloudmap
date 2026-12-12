@@ -2,7 +2,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -328,7 +328,8 @@ class PlanningJob(Base):
 
 class PlanVersion(Base):
     __tablename__ = 'plan_versions'
-    __table_args__ = (UniqueConstraint('delivery_date', 'version', name='uq_plan_version'),)
+    __table_args__ = (UniqueConstraint('delivery_date', 'version', name='uq_plan_version'),
+                      Index('ix_plan_scope_version', 'delivery_date', 'group_id', 'version'))
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     group_id: Mapped[str | None] = mapped_column(ForeignKey("demand_groups.id"), nullable=True, index=True)
     delivery_date: Mapped[str] = mapped_column(String(10), index=True)
@@ -365,3 +366,62 @@ class GroupArrangement(Base):
     entity_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     payload: Mapped[str] = mapped_column(Text)
     revision: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class PlanningExecution(Base):
+    __tablename__ = 'planning_executions'
+    job_id: Mapped[str] = mapped_column(ForeignKey('planning_jobs.id', ondelete='CASCADE'), primary_key=True)
+    generation: Mapped[int] = mapped_column(default=0)
+    deadline: Mapped[float]
+    wall_seconds: Mapped[float]
+    compute_seconds: Mapped[float]
+    used_seconds: Mapped[float] = mapped_column(default=0.)
+    metered_at: Mapped[float | None]
+    identity_json: Mapped[str] = mapped_column(Text)
+    checkpoint: Mapped[str | None] = mapped_column(Text)
+    recovery: Mapped[str | None] = mapped_column(String(80))
+
+
+class PlanSummary(Base):
+    __tablename__ = 'plan_summaries'
+    __table_args__ = (Index('ix_summary_price', 'delivery_date', 'group_id', 'snapshot_id',
+                            'blocking_issue_count', 'total_cents'),)
+    plan_id: Mapped[str] = mapped_column(ForeignKey('plan_versions.id', ondelete='CASCADE'), primary_key=True)
+    delivery_date: Mapped[str] = mapped_column(String(10))
+    group_id: Mapped[str | None] = mapped_column(String(36))
+    snapshot_id: Mapped[str] = mapped_column(String(36))
+    version: Mapped[int] = mapped_column(Integer)
+    input_fingerprint: Mapped[str] = mapped_column(String(64))
+    job_status: Mapped[str | None] = mapped_column(String(20))
+    road_status: Mapped[str] = mapped_column(String(64))
+    verified_min_cents: Mapped[int | None] = mapped_column(BigInteger)
+    verified_min_version: Mapped[int | None] = mapped_column(Integer)
+    total_cents: Mapped[int] = mapped_column(BigInteger)
+    dedicated_cents: Mapped[int] = mapped_column(BigInteger)
+    common_cents: Mapped[int] = mapped_column(BigInteger)
+    covered_count: Mapped[int] = mapped_column(Integer)
+    vehicle_count: Mapped[int] = mapped_column(Integer)
+    unassigned_count: Mapped[int] = mapped_column(Integer)
+    blocking_issue_count: Mapped[int] = mapped_column(Integer)
+    reference_notice_count: Mapped[int] = mapped_column(Integer)
+    valid: Mapped[bool] = mapped_column(Boolean)
+    confirmable: Mapped[bool] = mapped_column(Boolean)
+    road_source: Mapped[str] = mapped_column(String(64))
+    content_hash: Mapped[str] = mapped_column(String(64))
+    schema_version: Mapped[int] = mapped_column(Integer)
+    checksum: Mapped[str] = mapped_column(String(64))
+
+
+class PlanningProgress(Base):
+    __tablename__ = 'planning_progress'
+    __table_args__ = (Index('ix_progress_cursor', 'job_id', 'id'),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[str] = mapped_column(ForeignKey('planning_jobs.id', ondelete='CASCADE'))
+    payload: Mapped[str] = mapped_column(Text)
+
+
+class PlanningJobSummary(Base):
+    __tablename__ = 'planning_job_summaries'
+    job_id: Mapped[str] = mapped_column(ForeignKey('planning_jobs.id', ondelete='CASCADE'), primary_key=True)
+    budget: Mapped[str] = mapped_column(Text)
+    summary: Mapped[str | None] = mapped_column(Text)

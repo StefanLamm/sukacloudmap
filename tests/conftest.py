@@ -16,7 +16,7 @@ USER_PASSWORD = "Test-Only-Member-5827!"
 
 @pytest.fixture
 def settings(tmp_path):
-    return Settings(_env_file=None, environment="test", database_url=f"sqlite:///{tmp_path / 'test.db'}", allowed_hosts=["testserver", "127.0.0.1"], public_origin="http://testserver", map_auto_geocode_enabled=False, map_provider='OPEN')
+    return Settings(_env_file=None, environment="test", planning_worker_process=False, database_url=f"sqlite:///{tmp_path / 'test.db'}", allowed_hosts=["testserver", "127.0.0.1"], public_origin="http://testserver", map_auto_geocode_enabled=False, map_provider='OPEN')
 
 
 @pytest.fixture(autouse=True)

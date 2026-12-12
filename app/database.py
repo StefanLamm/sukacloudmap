@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from app.config import ROOT, Settings
 from app.models import SystemState
 
-SCHEMA_HEAD = "0007_store_delivery_mode"
+SCHEMA_HEAD = "0009_plan_summaries"
 
 
 def make_engine(settings: Settings) -> Engine:

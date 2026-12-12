@@ -78,3 +78,37 @@ def test_disabled_live_roads_never_fall_back_to_cache(settings):
     with pytest.raises(RoadError, match='当前入口明确关闭外部算路'):
         road.segment(car, origin, destination, AT)
     assert road.calls == 0 and road.known_segment(origin, destination) is None
+
+
+@pytest.mark.parametrize('adapter,payload,mode', [
+    (DrivingRoad, response, 'DRIVING'), (TruckRoad, truck_response, 'TRUCK'),
+])
+def test_inflight_measures_once_per_job_and_direction(settings, adapter, payload, mode):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import time
+
+    settings.amap_web_service_key = SecretStr('TEST_ONLY')
+    settings.planning_route_mode = mode
+    settings.driving_live_calls_enabled = settings.truck_live_calls_enabled = True
+    vehicle, origin, dest = truck_data()
+    entered, resume = Event(), Event()
+    def handler(_):
+        entered.set()
+        assert resume.wait(4)
+        return httpx.Response(200, json=payload())
+    road = adapter(settings, production_planning=True, fresh_only=True, limiter=NoWait(),
+                   transport=httpx.MockTransport(handler))
+    with ThreadPoolExecutor(2) as workers:
+        first = workers.submit(road.segment, vehicle, origin, dest, AT)
+        assert entered.wait(2)
+        second = workers.submit(road.segment, vehicle, origin, dest, AT)
+        deadline = time.monotonic() + 2
+        while not road.stats()['coalesced_requests'] and time.monotonic() < deadline:
+            time.sleep(.001)
+        resume.set()
+        assert first.result() == second.result() and first.result() is not second.result()
+    assert road.stats()['coalesced_requests'] == 1 and road.calls == 1 and not road._flights
+    road.segment(vehicle, dest, origin, AT)
+    assert road.calls == 2
+    road.close()

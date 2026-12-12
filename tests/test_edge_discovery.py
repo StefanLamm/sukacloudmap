@@ -270,3 +270,40 @@ def test_daily_default_truck_can_continue_after_no_matrix_discovery_skip(setting
     assert discovery['details']['new_network_calls'] == 0
     joint_stage = next(s for s in result['algorithm']['stages'] if s['stage'] == 'JOINT_REOPTIMIZATION')
     assert joint_stage['details']['skipped'] and joint_stage['details']['stop_reason'] == 'SWITCH_DISABLED'
+
+
+@pytest.mark.parametrize('throttled', [False, True])
+def test_dynamic_reverts_to_remaining_original_order(throttled):
+    from app.routing_engine import RoadError
+    data = measured_problem(30)
+    road = Road()
+    road.deep_experiments = SimpleNamespace(dynamic_edge_priority=True)
+    seen = []
+    def segment(car, a, b, at):
+        road.calls += 1
+        seen.append((a['id'], b['id']))
+        if throttled and road.calls == 1:
+            raise RoadError('ROAD_QPS_LIMIT', '测试限流')
+    road.segment = segment
+    rows = [(a,b) for a,b,_ in compatible_edge_proposals(data)]
+    report = collect_promising_edges(data, road, lambda: None)
+    assert report['direction_order'] == 'DYNAMIC'
+    assert report['yield_fallback'] == ('PROVIDER_THROTTLED' if throttled else 'NO_VERIFIED_GAIN')
+    start = 1 if throttled else report['dynamic_batch_size'] * 2
+    assert seen[start:] == [e for e in rows if e not in seen[:start]]
+    assert len(set(seen)) == len(seen) == len(rows)
+
+
+def test_yield_uses_independently_repriced_complete_orders():
+    from app.route_edge_yield import EdgeYield
+    from test_route_columns import problem, plan
+    body, road = problem(n=2)
+    road.settings = SimpleNamespace(road_qps=3)
+    kept, stats = [], {}
+    feedback = EdgeYield(normalize(body), road, plan(body, road), kept.append, stats, None, lambda: None)
+    ready = [(('W', '0'), ('0', '1'))]
+    for _ in range(8):
+        feedback.observe(ready)
+    assert kept[0]['total_fee'] == '11.00'
+    assert stats['yield_batches'][0]['whole_order_gain'] == '189.00'
+    assert stats['yield_batches'][0]['gain_per_second'] > 0

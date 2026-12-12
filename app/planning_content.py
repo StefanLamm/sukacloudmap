@@ -23,3 +23,19 @@ def content_fields(value) -> dict[str, str]:
     """Hash the same serialized text inserted into an immutable row."""
     text = encode(value)
     return {'content': text, 'content_hash': _digest(text)}
+
+
+def fee_cents(fee) -> int:
+    """Exact conversion. Never round corrupted fractional cents into valid prices."""
+    from decimal import Decimal, InvalidOperation
+    try:
+        value = Decimal(str(fee)) * 100
+        if value.is_finite() and 0 <= value < 2**63 and value == int(value):
+            return int(value)
+    except InvalidOperation:
+        pass
+    raise ValueError('费用必须为非负整数分')
+
+
+def fee_text(cents: int) -> str:
+    return f'{cents // 100}.{cents % 100:02}'

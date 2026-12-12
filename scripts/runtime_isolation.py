@@ -23,12 +23,17 @@ def runtime_workspace(workspace):
     external = source.parents[1] / '数据库'
     registry = external / 'data/runtime-isolation.json'
     try:
+        split = registry.exists() or registry.is_symlink() or (external / 'data/runtimes').exists()
         if not marker.exists():
-            if registry.exists() or marker.is_symlink():
+            if split or marker.is_symlink():
                 raise ValueError
             return source
+        if marker.resolve() != marker or not marker.is_file() or marker.stat().st_nlink != 1:
+            raise ValueError
         config = json.loads(marker.read_text())
         if isinstance(config, dict) and 'runtime_workspace' not in config:
+            if split:  # A stale checkout must never supersede a separate live registry.
+                raise ValueError
             return source
         if (config != {'runtime_workspace': '../../数据库'}
                 or marker.resolve() != marker or registry.resolve() != registry
@@ -42,9 +47,13 @@ def runtime_workspace(workspace):
 def runtime_roots(workspace):
     workspace = runtime_workspace(workspace)
     pointer = workspace / 'data/runtime-isolation.json'
-    if not pointer.exists():
+    if not pointer.exists() and not pointer.is_symlink():
+        if (workspace / 'data/runtimes').is_dir():
+            raise RuntimeError('运行登记缺失，尚未准备隔离环境，未回退到工作区业务库。')
         return None
     try:
+        if pointer.resolve() != pointer or not pointer.is_file() or pointer.stat().st_nlink != 1:
+            raise ValueError
         payload = json.loads(pointer.read_text())
         if not isinstance(payload, dict):
             raise ValueError
@@ -137,13 +146,13 @@ def validate_test_runtime(root, settings):
     if roots is None or (roots.get('test_root') != root and not qa):
         raise RuntimeError('当前目录不是已登记的独立测试版本。')
     config = root / '.env'
-    if not config.is_file() or config.is_symlink():
+    if not config.is_file() or config.is_symlink() or config.stat().st_nlink != 1:
         raise RuntimeError('测试版缺少独立配置文件。')
     try:
         url = make_url(settings.database_url.get_secret_value())
     except ArgumentError:
         raise RuntimeError('测试数据库地址配置无效。') from None
-    if url.drivername != 'sqlite' or not url.database:
+    if url.drivername != 'sqlite' or not url.database or url.query:
         raise RuntimeError('测试版仅允许专属 SQLite 副本。')
     paths = [Path(url.database), Path(settings.amap_reference_graph_path)]
     for path in paths:
@@ -153,6 +162,13 @@ def validate_test_runtime(root, settings):
                 or resolved == root / 'data'
                 or (resolved.exists() and (not resolved.is_file() or resolved.stat().st_nlink != 1))):
             raise RuntimeError('测试数据库和道路缓存必须位于测试版专属目录，且不能共享文件。')
+        # SQLite opens these alongside the main file. A linked WAL could
+        # silently couple two environments even with distinct main inodes.
+        for suffix in ('-wal', '-shm', '-journal'):
+            sidecar = Path(str(path) + suffix)
+            if sidecar.is_symlink() or (sidecar.exists() and (
+                    not sidecar.is_file() or sidecar.stat().st_nlink != 1)):
+                raise RuntimeError('测试数据库旁文件必须为测试版专属文件。')
     if paths[0] == paths[1] or not paths[0].is_file():
         raise RuntimeError('测试数据库副本不存在或与道路缓存路径重复。')
     if not qa and settings.cookie_namespace not in {'test_local', 'test_external'}:

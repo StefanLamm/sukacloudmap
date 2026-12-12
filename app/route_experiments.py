@@ -10,6 +10,8 @@ class DeepExperiments:
     fragment_merging: bool = False
     stage_budget_reservation: bool = False
     native_candidate_retention: str = 'first'
+    parallel_search: bool = False
+    dynamic_edge_priority: bool = False
     joint_reoptimization: bool = False
     scalable_joint_search: bool = False
     quote_group_rotation: bool = False

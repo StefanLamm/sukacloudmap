@@ -38,6 +38,7 @@ def test_cache_appearance_during_job_respects_publication_and_cutoffs(basis, app
     original_fingerprint = state(client, group)['input_fingerprint']
     assert original['input']['stores'][0]['region_code'] == ''
     assert 'equivalent_input_fingerprint' not in original
+    entered_before_search = []
     entered_at_publication = []
     monotonic = time.monotonic
     clock = SimpleNamespace(offset=0.)
@@ -46,6 +47,11 @@ def test_cache_appearance_during_job_respects_publication_and_cutoffs(basis, app
 
         def expire_after_check(*args, **kwargs):
             current = original_current(*args, **kwargs)
+            # Recovery validates inputs before search too. Inject the
+            # overrun only after the coordinated solver has been released.
+            if not release.is_set():
+                entered_before_search.append(current)
+                return current
             entered_at_publication.append(current)
             clock.offset = 10000.
             return current
@@ -73,6 +79,7 @@ def test_cache_appearance_during_job_respects_publication_and_cutoffs(basis, app
     done = waited(client, job)
     assert done['summary']['total_fee'] == '15.75'
     if terminal == 'WALL_BUDGET':
+        assert entered_before_search == [True]
         assert entered_at_publication == [True]
         assert done['status'] == 'FAILED' and done['error_code'] == 'WALL_BUDGET' and not done['plan_id']
         with app.state.sessions() as db:

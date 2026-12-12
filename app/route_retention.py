@@ -80,7 +80,8 @@ class CandidateRetention:
         group = first.get('warehouse_id', ''), str(first.get('signature', ''))
         mandatory = any(tasks.get(task, {}).get('common_unit_price', 'OPTIONAL') is None for task in key[1])
         # Separate physical cars: a route cannot occupy another car by alias.
-        return group, mandatory, int(log2(len(key[1]))), key[0]
+        area = str(first.get('region_code') or first.get('city') or '')
+        return group, mandatory, int(log2(len(key[1]))), key[0], area
 
     def _diverse(self, candidates):
         strata = {}

@@ -11,6 +11,9 @@ import json
 import math
 import time
 import zlib
+from functools import wraps
+from concurrent.futures import Future, TimeoutError as FutureTimeout
+import threading
 
 import httpx
 
@@ -85,6 +88,47 @@ class FixtureRoad:
     def stats(self): return {'source': 'FIXTURE', 'calls': 0, 'fixture_reads': self.misses, 'cache_hits': self.hits, 'call_limit': 0}
 
 
+def _coalesce(method):
+    """One in-flight request per exact binding. Each job owns its own registry."""
+    @wraps(method)
+    def segment(self, vehicle, origin, destination, departure):
+        if not self.fresh_only:
+            return method(self, vehicle, origin, destination, departure)
+        # Provider driving receipts may be rebound by the adapter. Never
+        # hand another vehicle's or departure's already-bound result to a waiter.
+        source = 'DRIVING' if isinstance(self, DrivingRoad) else 'LIVE'
+        request = road_request(vehicle, origin, destination, departure, source,
+                               strategy=32 if source == 'DRIVING' else 11)
+        key = content_hash(request)
+        with self._flight_lock:
+            future = self._flights.get(key)
+            if future is None:
+                self._flights[key] = future = Future()
+                owner = True
+            else:
+                self.coalesced_requests += 1
+                owner = False
+        if not owner:
+            while not future.done():
+                self.check_network_control()
+                try:
+                    future.result(timeout=.05)
+                except FutureTimeout:
+                    continue
+            return deepcopy(future.result())
+        try:
+            result = method(self, vehicle, origin, destination, departure)
+            future.set_result(result)
+            return result
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self._flight_lock:
+                del self._flights[key]
+    return segment
+
+
 class TruckRoad:
     def __init__(self, settings, call_limit=None, cache_get=None, cache_put=None, transport=None, cancelled=lambda: False, limiter=None,
                  *, production_planning=False, wall_deadline=None, network_control=None, timer=None,
@@ -104,6 +148,9 @@ class TruckRoad:
         self.network_stop_reason = None
         self.io_seconds = 0.
         self.calls = self.hits = self.failures = 0
+        self._flight_lock = threading.Lock()
+        self._flights = {}
+        self.coalesced_requests = 0
         self._recent_dispatches = deque()
         self._dispatch_peak = 0
         self._http_client = None
@@ -212,6 +259,7 @@ class TruckRoad:
         return {'source': 'LIVE', 'calls': self.calls, 'cache_hits': self.hits, 'failures': self.failures,
                 'call_limit': self.call_limit,
                 'dispatch_peak_one_second': self._dispatch_peak,
+                'coalesced_requests': self.coalesced_requests,
                  'measurement_policy': 'CURRENT_JOB_PROVIDER_ONLY' if self.fresh_only else 'REFERENCE_CACHE_ALLOWED',
                  'batch_started_at': self.batch_started_at,
                 'total_call_policy': 'PRODUCTION_UNLIMITED' if getattr(self, 'production_planning', False) else 'EXPLICIT_RESEARCH_ALLOWANCE',
@@ -228,6 +276,7 @@ class TruckRoad:
             raise RoadError('TRUCK_PROFILE_MISSING','车辆货车通行参数不全')
         if origin.get('crs') != 'GCJ02' or origin.get('longitude') is None or origin.get('latitude') is None:
             raise RoadError('COORDINATES_NOT_READY','仓库算路坐标尚未核验')
+    @_coalesce
     def segment(self, vehicle, origin, destination, departure):
         missing = [k for k in PROFILE if vehicle.get(k) is None]
         if missing: raise RoadError('TRUCK_PROFILE_MISSING', '车辆货车通行参数不全：' + '、'.join(missing))
@@ -349,6 +398,27 @@ class DrivingRoad(TruckRoad):
             super().close()
         finally:
             if self.graph is not None:self.graph.close()
+
+    def ranking_hint(self, origin, destination):
+        """Historical distance for ordering only. Never enter the current matrix."""
+        if not getattr(self, 'fresh_only', False) or not getattr(self, 'production_planning', False):
+            return None
+        if self.graph is None:
+            settings = self.settings
+            if settings.environment == 'test':
+                if not settings.amap_reference_graph_test_enabled:
+                    return None
+                from scripts.runtime_isolation import validate_test_runtime
+                validate_test_runtime(ROOT, settings)
+            from app.road_graph import ReferenceGraph
+            self.graph = ReferenceGraph(settings.amap_reference_graph_path)
+        try:
+            metric = self.graph.get_metrics(content_hash(self.reference_request(origin, destination)))
+            if metric and metric['received_at'] <= int(time.time()):
+                return metric['meters']
+        except (KeyError, TypeError, ValueError, RoadError):
+            pass
+        return None
 
     def known_segment(self,origin,destination):
         """Only nonbinding measured hints; accepted routes still use segment()."""
@@ -502,6 +572,7 @@ class DrivingRoad(TruckRoad):
         except (KeyError, TypeError, ValueError):
             raise RoadError('COORDINATES_NOT_READY', '驾车参考算路要求已关联且声明坐标系的位置，请先核对仓库和门店位置')
 
+    @_coalesce
     def segment(self, vehicle, origin, destination, departure):
         self.preflight(vehicle, origin); self.validate_point(destination)
         request = road_request(vehicle, origin, destination, departure, 'DRIVING', strategy=32)

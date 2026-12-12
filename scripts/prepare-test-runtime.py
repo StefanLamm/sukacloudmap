@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 from pydantic import SecretStr
 from sqlalchemy.engine import make_url
 from app.config import Settings
+from app.source_provenance import app_source_inventory, write_build_manifest, collect_source_provenance
 from scripts.backup_sqlite import backup
 from scripts.runtime_isolation import runtime_roots, runtime_workspace
 
@@ -149,7 +150,7 @@ def check_existing_runtime(target):
     """Run before copying source/config so an old lock cannot be overwritten first."""
     for relative in ('data', 'data/external-test', 'data/external-test/settings.json', 'data/reference-graph.db', '.env', '.venv', 'frontend', 'frontend/dist', 'requirements.lock', 'source-manifest.json'):
         path = target / relative
-        if path.resolve() != path or path.is_symlink():
+        if path.resolve() != path or path.is_symlink() or (path.is_file() and path.stat().st_nlink != 1):
             raise RuntimeError('测试运行目录不能通过链接共用稳定版文件。')
     database = target / 'data/application.db'
     if database.exists() and (not database.is_file() or database.stat().st_nlink != 1):
@@ -235,7 +236,8 @@ def _prepare(*, committed_only=False):
                 continue
             raise RuntimeError('源文件清单包含私有或链接文件，请检查 Git 跟踪状态。')
         destination = target / name
-        if destination.resolve() != destination or destination.is_symlink():
+        if (destination.resolve() != destination or destination.is_symlink()
+                or (destination.exists() and (not destination.is_file() or destination.stat().st_nlink != 1))):
             raise RuntimeError('快照代码不能使用链接。')
         destination.parent.mkdir(parents=True, exist_ok=True)
         if committed_only:
@@ -269,7 +271,21 @@ def _prepare(*, committed_only=False):
     external.mkdir(mode=0o700, exist_ok=True)
     if not (external / 'settings.json').exists():
         shutil.copy2(stable / 'data/external-test/settings.json', external / 'settings.json')
-    private_json(previous, {'branch': 'test', 'base_commit': commit, 'files': hashes})
+    # Do not retain the preceding build's attestation. Verify installed app
+    # bytes independently, including stale Python modules not tracked by Git.
+    if (target / 'app').is_dir():
+        with tempfile.TemporaryDirectory(dir=target) as folder:
+            manifest = write_build_manifest(ROOT, Path(folder) / 'manifest.json')
+        if committed_only and (manifest['commit'] != commit
+                or app_source_inventory(target)['app_file_hashes'] != manifest['app_file_hashes']):
+            raise RuntimeError('测试快照与提交的后端源码不一致，请核对残留文件。')
+        private_json(target / 'build-source-manifest.json', manifest)
+        if committed_only and collect_source_provenance(target)['commit'] != commit:
+            raise RuntimeError('测试快照构建清单校验失败。')
+    assets = {p.relative_to(dist).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in sorted(dist.rglob('*')) if p.is_file()}
+    private_json(previous, {'branch': 'test', 'base_commit': commit, 'files': hashes,
+                            'committed_only': committed_only, 'frontend_dist': assets})
     if 'test_root' not in roots:
         registry = workspace / 'data/runtime-isolation.json'
         private_json(registry, {**json.loads(registry.read_text()), 'test_root': str(target)})

@@ -1,9 +1,9 @@
 """Bounded whole-line neighborhoods for joint dedicated/common reoptimization.
 
 The caller explicitly enables this phase and owns its time allowance. Two to
-four current lines are completely thawed together with related common tickets
+five current lines are completely thawed together with related common tickets
 and idle physical cars. Other lines and their cars remain fixed. Candidates
-    use current road measurements, and only the host's full independent proof may
+use current road measurements, and only the host's full independent proof may
 publish a strictly cheaper complete allocation. City labels impose no boundary.
 """
 from copy import deepcopy
@@ -55,16 +55,22 @@ def _relation(search, left, right):
     return best
 
 
+def _locked(search):
+    return ({vid for vid, car in search.data['vehicles'].items() if car.get('locked')} |
+            {row['vehicle_id'] for row in search.best['routes'] if row.get('locked')})
+
+
 def _scope(search, anchor_id, count, max_common):
     routes = list(search.best_routes)
+    locked = _locked(search)
+    if anchor_id in locked:
+        return None
     anchor = next((row for row in routes if row['vehicle_id'] == anchor_id), None)
     if anchor is None:
         return None
     warehouse = search.data['vehicles'][anchor_id]['warehouse_id']
-    peers = [row for row in routes if row is not anchor and
+    peers = [row for row in routes if row is not anchor and row['vehicle_id'] not in locked and
              search.data['vehicles'][row['vehicle_id']]['warehouse_id'] == warehouse]
-    if not peers:
-        return None
     peers.sort(key=lambda row: (_relation(search, anchor['task_ids'], row['task_ids']),
                                 -float(search.decorate(row)['_net']), row['vehicle_id']))
     selected = [anchor, *peers[:count - 1]]
@@ -84,7 +90,7 @@ def _scope(search, anchor_id, count, max_common):
     added = list(dict.fromkeys(chain.from_iterable(zip(costly, near))))[:max_common]
     ids.update(added)
     cars = {vid: vehicle for vid, vehicle in search.data['vehicles'].items()
-            if vehicle['available'] and vehicle['warehouse_id'] == warehouse and vid not in frozen_cars}
+            if vehicle['available'] and vehicle['warehouse_id'] == warehouse and vid not in frozen_cars and vid not in locked}
     data = {**search.data, 'tasks': {i: search.tasks[i] for i in sorted(ids)}, 'vehicles': cars}
     full_by_car = {row['vehicle_id']: row for row in search.best['routes']}
     initial = assemble(data, [deepcopy(full_by_car[row['vehicle_id']]) for row in selected], set(added), set())
@@ -286,7 +292,66 @@ def _scalable_columns(local, diagnostics):
                           compute_seconds=round(local.compute_elapsed() - started, 6))
 
 
-def reoptimize_joint_routes(search, *, seconds=None, max_routes=4, max_neighborhoods=6,
+def _grow_common(search, control, deadline, diagnostics, *, cold=False):
+    """A wholly outsourced day has no anchor lines to thaw. Seed the same
+    fleet selector from scratch, keeping only measured, compatible columns.
+    """
+    from app.route_prefix import compatible_cars, prefix_orders, quote_groups
+    groups = quote_groups(search.data)
+    stats = diagnostics['prefix_growth'] = {'width': 8, 'max_depth': 0,
+        'unprofitable_prefixes': 0, 'admitted': 0, 'groups': 0}
+    locked = _locked(search)
+    end = search.compute_elapsed() + max(0., deadline - search.compute_elapsed()) * (
+        .22 if search.best_routes else .70)
+    for index, ((warehouse, _), ids) in enumerate(groups):
+        control()
+        if len(ids) <= 7:
+            continue
+        cars = [car for car in compatible_cars(search.data, warehouse) if car['id'] not in locked]
+        if not cars:
+            continue
+        now = search.compute_elapsed()
+        cutoff = now + (end - now) / (len(groups) - index)
+        def tick():
+            control()
+            if search.compute_elapsed() >= cutoff:
+                raise StopSearch('PREFIX_SLICE')
+        stats['groups'] += 1
+        try:
+            for row, score in prefix_orders(search.data, ids, cars[0], search.road, tick, seed=search.seed + index):
+                stats['max_depth'] = max(stats['max_depth'], len(row['task_ids']))
+                if score[0] == 0 and score[1] >= 0:
+                    stats['unprofitable_prefixes'] += 1
+                    continue
+                for car in cars:
+                    tick()
+                    if stats['admitted'] >= 4096:
+                        break
+                    if car['max_pieces'] >= row['pieces']:
+                        search.remember({**row, 'vehicle_id': car['id']})
+                        stats['admitted'] += 1
+                if stats['admitted'] >= 4096:
+                    break
+        except StopSearch as exc:
+            if exc.reason != 'PREFIX_SLICE':
+                raise
+        if stats['admitted'] >= 4096:
+            break
+    if stats['admitted'] and cold and not locked and min(deadline - search.compute_elapsed(), search.remaining()) > .08:
+        prior = search.best, search.best_routes, search.best_rank
+        try:
+            search.pack(selection_share=min(.20, (deadline - search.compute_elapsed()) * .6 / search.remaining()))
+        finally:
+            if (not _complete(search.data, search.best) or
+                    Decimal(search.best['total_fee']) >= Decimal(prior[0]['total_fee'])):
+                search.best, search.best_routes, search.best_rank = prior
+            else:
+                diagnostics['complete_actual_improvements'] += 1
+    search.evaluations += stats['admitted']
+    diagnostics['candidate_count'] = diagnostics.get('candidate_count', 0) + stats['admitted']
+
+
+def reoptimize_joint_routes(search, *, seconds=None, max_routes=5, max_neighborhoods=6,
                             max_common=12, exact_stores=7, native=True, scalable=True):
     """Mutate ``search.best`` only after strict complete actual-fee improvement.
 
@@ -296,7 +361,7 @@ def reoptimize_joint_routes(search, *, seconds=None, max_routes=4, max_neighborh
     groups; larger groups receive full-line native routing and insertion seeds.
     A proven pool optimum is explicitly not a global routing optimum.
     """
-    bounds = ((max_routes, 2, 4), (max_neighborhoods, 1, 64),
+    bounds = ((max_routes, 2, 5), (max_neighborhoods, 1, 64),
               (max_common, 0, 100), (exact_stores, 1, 8))
     if not isinstance(scalable,bool):
         raise ValueError('scalable must be a boolean')
@@ -340,8 +405,21 @@ def reoptimize_joint_routes(search, *, seconds=None, max_routes=4, max_neighborh
     search.control = control
     local = None
     try:
-        anchors = sorted(search.best_routes, key=lambda row: (-search.decorate(row)['_net'], row['vehicle_id']))
+        # Global growth is for a cold start. Once lines exist, keep every
+        # column inside the selected thawed scope (including any locked cars).
+        cold_start = scalable and not search.best_routes
+        if cold_start:
+            _grow_common(search, control, deadline, diagnostics, cold=True)
+            if len(search.best_routes) <= 1:
+                return diagnostics
+        locked = _locked(search)
+        anchors = sorted((r for r in search.best_routes if r['vehicle_id'] not in locked),
+                         key=lambda row: (-search.decorate(row)['_net'], row['vehicle_id']))
         anchor_ids = [row['vehicle_id'] for row in anchors]
+        # There is only one distinct scope for up to two cars of one warehouse.
+        # Leave it the whole allowance, including a first native-library import.
+        if len(anchor_ids) <= 2 and len({search.data['vehicles'][vid]['warehouse_id'] for vid in anchor_ids}) == 1:
+            max_neighborhoods = 1
         seen = set()
         for index in range(max_neighborhoods):
             control()
@@ -367,6 +445,7 @@ def reoptimize_joint_routes(search, *, seconds=None, max_routes=4, max_neighborh
             row = {'before_vehicles': len(search.best_routes), 'thawed_routes': len(thawed_cars), 'thawed_vehicle_ids': sorted(thawed_cars),
                    'task_count': len(data['tasks']), 'related_common_tasks': len(added),
                    'eligible_physical_cars': len(data['vehicles']),
+                   'candidate_idle_cars': len(data['vehicles']) - len(thawed_cars),
                    'before_fee': search.best['total_fee'], 'after_fee': search.best['total_fee'],
                    'generated_orders': 0, 'missing_metric_orders': 0,
                    'live_connection_evaluations': 0,
@@ -556,6 +635,8 @@ def reoptimize_joint_routes(search, *, seconds=None, max_routes=4, max_neighborh
                         raise
                     row['generation_stop_reason'] = exc.reason
                 local.pack()
+                if large and scalable and local.remaining() > .15:
+                    _grow_common(local, tick, local.search_seconds, row)
                 if large and native and local.remaining() > .15:
                     from app.route_ortools import generate_ortools_candidates
                     def batch(specs):
@@ -599,6 +680,7 @@ def reoptimize_joint_routes(search, *, seconds=None, max_routes=4, max_neighborh
             finally:
                 row['after_fee'] = search.best['total_fee']
                 row['after_vehicles'] = len(search.best_routes)
+                row['dispatched_in_scope'] = len(search.best_routes) - len(fixed)
                 row['elapsed_seconds'] = round(time.monotonic() - neighborhood_started, 5)
                 row['compute_seconds'] = round(search.compute_elapsed() - neighborhood_compute_started, 5)
                 row['candidate_count'] = local.evaluations

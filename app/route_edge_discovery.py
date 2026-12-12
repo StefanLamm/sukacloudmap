@@ -134,13 +134,18 @@ def _km_candidate_paths(data, proposals, control):
 class _KmGapOrder:
     """Reorder only slots already occupied by candidate KM directions."""
 
-    def __init__(self, data, proposals, paths, lookup, points, control, diagnostics, protected):
+    def __init__(self, data, proposals, paths, lookup, points, control, diagnostics, protected, *, dynamic=False, ranking_hint=None):
         self.stats = diagnostics
+        self.dynamic = dynamic
+        self.ready_paths = []
+        self.paths = []
+        self.opportunity = Counter()
         self.routes = defaultdict(list)
         self.pending = []
         self.support = Counter()
         self.ready = Counter()
         self.known = {}
+        hint_metres = {}
         for path in sorted(paths):
             control()
             missing = set()
@@ -148,13 +153,33 @@ class _KmGapOrder:
                 if edge not in self.known:
                     control()
                     a, b = edge
-                    self.known[edge] = lookup(points[a], points[b]) is not None
+                    metric = lookup(points[a], points[b])
+                    self.known[edge] = metric is not None
+                    if dynamic:
+                        if metric and 'meters' in metric:
+                            hint_metres[edge] = metric['meters']
+                        elif callable(ranking_hint):
+                            hint = ranking_hint(points[a], points[b])
+                            if hint is not None:
+                                hint_metres[edge] = hint
+                                diagnostics['historical_ranking_hints'] = diagnostics.get('historical_ranking_hints', 0) + 1
                 if not self.known[edge]:
                     missing.add(edge)
             if not missing:
                 continue
             number = len(self.pending)
             self.pending.append(missing)
+            self.paths.append(path)
+            if dynamic:
+                # An upper bound for ordering only, never a candidate price.
+                potential = sum(Decimal(common_fee(data['tasks'][b]['pieces'],
+                                data['tasks'][b]['common_unit_price']) or '0') for _, b in path)
+                # Unknown legs still need fresh evidence. A historical scalar
+                # only breaks ranking ties and never satisfies a missing leg.
+                per_km = Decimal(data['tasks'][path[0][1]]['quote']['per_km'])
+                potential -= per_km * sum(hint_metres.get(edge, 0) for edge in path) / 1000
+                for edge in missing:
+                    self.opportunity[edge] = max(self.opportunity[edge], potential)
             for edge in missing:
                 self.routes[edge].append(number)
                 self.support[edge] += 1
@@ -171,6 +196,9 @@ class _KmGapOrder:
         for heap in self.heaps.values():
             heapify(heap)
         self.taken = set()
+        self.slots = 0
+        self.original = {flag: [edge for edge in self.rows if (edge[1] in self.mandatory) == flag][::-1]
+                         for flag in (True, False)}
         diagnostics.update(km_candidate_paths=len(paths), km_paths_missing_roads=len(self.pending),
                            km_single_gap_queries=0, km_reused_direction_queries=0,
                            km_paths_with_all_directions_added=0)
@@ -179,11 +207,19 @@ class _KmGapOrder:
         # A direction that completes a route wins. Otherwise favour a
         # direction used by several still viable paths. Familiar baseline
         # ordering breaks ties, including failed/abandoned alternatives.
-        return (-self.ready[edge], -self.support[edge], self.rows[edge][0])
+        return (-self.ready[edge], -self.support[edge], -self.opportunity[edge], self.rows[edge][0])
 
     def next(self, a, b, car):
         if (a, b) not in self.rows:
             return a, b, car
+        self.slots += 1
+        if self.dynamic and self.slots % 12 == 0:
+            queue = self.original[b in self.mandatory]
+            while queue and queue[-1] in self.taken:
+                queue.pop()
+            edge = queue.pop()
+            self.taken.add(edge)
+            return *edge, self.rows[edge][1]
         heap = self.heaps[b in self.mandatory]
         while heap:
             rank, edge = heappop(heap)
@@ -217,12 +253,14 @@ class _KmGapOrder:
                 changed.add(last)
             elif not missing:
                 self.stats['km_paths_with_all_directions_added'] += 1
+                if self.dynamic and not self.stats.get('yield_fallback'):
+                    self.ready_paths.append(self.paths[number])
         for other in changed:
             if other in self.rows:
                 heappush(self.heaps[other[1] in self.mandatory], (self.rank(other), other))
 
 
-def collect_promising_edges(data, road, control, *, incumbent=None, phase_wall_seconds=None, diagnostics=None):
+def collect_promising_edges(data, road, control, *, incumbent=None, phase_wall_seconds=None, diagnostics=None, keep=None):
     started = monotonic()
     result = {'method':'COMPATIBLE_DIRECTED_NEIGHBOUR_DISCOVERY', 'new_network_calls':0,
               'proposed_directions':0, 'already_known':0, 'measured_directions':0,
@@ -255,8 +293,13 @@ def collect_promising_edges(data, road, control, *, incumbent=None, phase_wall_s
         result['proposed_directions'] = len(proposals)
         gap_order = None
         prioritize = getattr(getattr(road, 'deep_experiments', None), 'prioritize_km_bridges', False)
-        result['direction_order'] = 'KM_ROUTE_GAPS' if prioritize else 'BASELINE'
-        if prioritize:
+        dynamic = getattr(getattr(road, 'deep_experiments', None), 'dynamic_edge_priority', False)
+        result['direction_order'] = 'DYNAMIC' if dynamic else 'KM_ROUTE_GAPS' if prioritize else 'BASELINE'
+        feedback = None
+        if dynamic:
+            from app.route_edge_yield import EdgeYield
+            feedback = EdgeYield(data, road, incumbent, keep, result, phase_wall_seconds, tick)
+        if prioritize or dynamic:
             paths = _km_candidate_paths(data, proposals, tick)
             protected = set()
             if incumbent and getattr(road, 'fresh_only', False):
@@ -264,16 +307,24 @@ def collect_promising_edges(data, road, control, *, incumbent=None, phase_wall_s
                     start = data['vehicles'][route['vehicle_id']]['warehouse_id']
                     ids = route['task_ids']
                     protected.update(zip([start, *ids], ids))
-            gap_order = _KmGapOrder(data, proposals, paths, lookup, points, tick, result, protected)
+            gap_order = _KmGapOrder(data, proposals, paths, lookup, points, tick, result, protected,
+                                    dynamic=dynamic, ranking_hint=getattr(road, 'ranking_hint', None))
+        served = set()
+        original = iter(proposals)
         for a, b, car in proposals:
             tick()
-            if gap_order is not None:
+            if feedback is not None and result.get('yield_fallback'):
+                gap_order = None
+                a, b, car = next(row for row in original if row[:2] not in served)
+            elif gap_order is not None:
                 a, b, car = gap_order.next(a, b, car)
+            served.add((a, b))
             if lookup(points[a], points[b]) is not None:
                 result['already_known'] += 1
                 if gap_order is not None:
                     gap_order.observed((a, b), available=True, queried=False)
                 continue
+            throttle = False
             try:
                 road.segment(car, points[a], points[b],
                              data['warehouses'][car['warehouse_id']]['earliest_departure_at'])
@@ -286,6 +337,11 @@ def collect_promising_edges(data, road, control, *, incumbent=None, phase_wall_s
                 if gap_order is not None:
                     gap_order.observed((a, b), available=False, queried=True)
                 result['failures'][exc.code] = result['failures'].get(exc.code, 0) + 1
+                throttle = exc.code in {'ROAD_QPS_LIMIT', 'ROAD_CALL_BUDGET'}
+            if feedback is not None and gap_order is not None:
+                feedback.observe(gap_order.ready_paths, throttle=throttle)
+        if feedback is not None and gap_order is not None:
+            feedback.observe(gap_order.ready_paths, final=True)
         result['stop_reason'] = 'PROPOSALS_EXHAUSTED'
     except StopSearch as exc:
         result['stop_reason'] = exc.reason

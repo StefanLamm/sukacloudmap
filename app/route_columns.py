@@ -697,6 +697,13 @@ def select_portfolio(body, road, results, *, seconds, cancelled=lambda: False, p
                 break
         control()
         classes = _vehicle_classes(data, columns, control)
+        if parallel_orders := getattr(road, 'parallel_orders', None):
+            included = set()
+            for group in classes:
+                control()
+                included.update(order for row in group['patterns']
+                                if (order := tuple(row['task_ids'])) in parallel_orders)
+            diagnostics['parallel_orders_in_model'] = len(included)
         if stage_trace is not None:
             mark('MODEL_INCLUDED');mark('MODEL_SELECTED')
             for group in classes:

@@ -44,3 +44,36 @@ for(const phase of ['history','plan'] as const)it(`迟到的初始${phase==='his
  const submitted=call.mock.calls.find(c=>String(c[0]).startsWith('/planning/examples/MIXED_56/recalculate')&&c[1]==='POST')!;
  expect(submitted[2].auto_dedicated_ids).toEqual(['E']);
 });
+
+it('切组后旧组的迟到详情不能覆盖新版本',async()=>{
+ const old=deferred<typeof saved>();
+ const next={...saved,id:'N',version:8};
+ call.mockImplementation(async(path:string)=>{
+  if(path.includes('/plans?'))return path.endsWith('group_id=A')?history:{items:[next],total:1,head_version:8};
+  if(path==='/planning/plans/P')return old.promise;
+  if(path==='/planning/plans/N')return next;
+  return {items:[]};
+ });
+ const props={day,demand:null,notify:()=>{}};
+ const view=render(<PlanPanel {...props} groupId="A"/>);
+ await waitFor(()=>expect(call.mock.calls.some(c=>c[0]==='/planning/plans/P')).toBe(true));
+ view.rerender(<PlanPanel {...props} groupId="B"/>);
+ await screen.findByRole('heading',{name:'方案 V8'});
+ await act(async()=>{old.resolve(saved);await old.promise;});
+ expect(screen.queryByRole('heading',{name:'方案 V5'})).toBeNull();
+});
+
+it('刷新乱序时只保留最后发出的列表',async()=>{
+ const old=deferred<typeof history>();
+ let first=true;
+ call.mockImplementation(async(path:string)=>{
+  if(path.includes('/plans?')&&first){first=false;return old.promise;}
+  if(path.includes('/plans?'))return {items:[{...saved,version:7}],head_version:7,total:1};
+  return {items:[]};
+ });
+ render(<PlanPanel day={day} demand={null} notify={()=>{}}/>);
+ fireEvent.click(screen.getByRole('button',{name:'刷新方案历史'}));
+ await screen.findByText(/V7 · 草稿/);
+ await act(async()=>{old.resolve(history);await old.promise;});
+ expect(screen.queryByText(/V5 · 草稿/)).toBeNull();
+});

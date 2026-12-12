@@ -336,3 +336,25 @@ def test_committed_only_ignores_untracked_and_rejects_dirty_tree(tmp_path, monke
     with pytest.raises(RuntimeError, match='源码与提交不一致'):
         helper.prepare(committed_only=True)
     assert (target / 'sample.py').read_text() == 'source = 1\n'
+
+
+def test_installed_app_and_dist_manifest_follow_committed_tree(tmp_path, monkeypatch):
+    import hashlib
+    from app.source_provenance import collect_source_provenance
+    helper = module()
+    check_output = helper.subprocess.check_output
+    root, _, target, _ = workspace(tmp_path, monkeypatch, helper)
+    monkeypatch.setattr(helper.subprocess, 'check_output', check_output)
+    (root / 'app').mkdir()
+    (root / 'app/worker.py').write_text('BUILD = 19')
+    for args in (['init', '-b', 'test'], ['add', 'app', 'requirements.lock'],
+                 ['-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-m', 'fixture']):
+        check_output(['git', *args], cwd=root)
+    helper.prepare(committed_only=True)
+    manifest = json.loads((target / 'source-manifest.json').read_bytes())
+    assert manifest['committed_only']
+    assert manifest['frontend_dist'] == {'index.html': hashlib.sha256(b'test frontend').hexdigest()}
+    assert collect_source_provenance(target)['commit'] == manifest['base_commit']
+    (target / 'app/rogue.py').write_text('BUILD = 12')
+    with pytest.raises(RuntimeError, match='残留文件'):
+        helper.prepare(committed_only=True)

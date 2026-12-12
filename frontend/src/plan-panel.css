@@ -25,3 +25,10 @@
 .plan-budget-option input:disabled+.plan-budget-segment{cursor:default}
 .plan-manual-policy input[type=number]{max-width:165px}
 @media(max-width:650px){.plan-budget-picker{flex-basis:100%;max-width:340px}.plan-launch-actions{width:100%}.plan-budget-segment{padding-inline:4px}}
+.plan-review {margin:12px 0;padding:14px 16px;border:1px solid var(--border,#dfe6eb);border-radius:10px;font-size:13px;line-height:1.55}
+.plan-review-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:14px}
+.plan-review-grid strong {display:block;font-variant-numeric:tabular-nums;font-size:16px;margin:3px 0}
+.plan-review p {margin:8px 0 0;color:var(--muted,#576777)}
+.plan-review details {margin-top:8px}
+.plan-review summary {cursor:pointer}
+.plan-review ul {max-height:230px;overflow:auto}

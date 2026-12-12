@@ -175,7 +175,7 @@ def test_zero_allowance_and_cancel_preserve_initial_complete_allocation():
     assert search.best == original
 
 
-@pytest.mark.parametrize('limit', [1, 5, True])
+@pytest.mark.parametrize('limit', [1, 6, True])
 def test_invalid_thawed_line_count_is_rejected(limit):
     body, road = problem(n=4, cars=2, common=None, capacity=2)
     search, _ = prepared(body, road, [('V0', ['0', '1']), ('V1', ['2', '3'])])
@@ -264,3 +264,103 @@ def test_large_mandatory_neighborhood_passes_complete_thawed_scope_to_native(mon
     assert len(search.best['routes']) == 1
     assert details['neighborhoods'][0]['native_diagnostics']['stop_reason'] == 'SEARCH_COMPLETED'
     assert check_result(search.data, search.best)['valid']
+
+
+def five_line_ring():
+    body, road = problem(n=10, cars=6, capacity=2, common=None)
+    body['vehicles'][-1]['locked'] = True
+    initial = []
+    # A perfect matching is compulsory. Each pickup can retain its own
+    # destination or take the next one. Any proper subcycle leaves a gap.
+    road.matrix.clear()
+    for i in range(5):
+        left, right = str(i), str(i + 5)
+        initial.append(('V' + left, [left, right]))
+        road.matrix['W', left] = {'meters': 10000, 'seconds': 60}
+        road.matrix[left, right] = {'meters': 9000, 'seconds': 60}
+        road.matrix[left, str(5 + (i + 1) % 5)] = {'meters': 1000, 'seconds': 60}
+    return body, road, initial
+
+
+@pytest.mark.parametrize('limit,expected', [(4, '95.00'), (5, '55.00')])
+def test_five_line_cycle_requires_all_five_real_cars(limit, expected):
+    body, road, initial = five_line_ring()
+    search, _ = prepared(body, road, initial)
+    details = reoptimize_joint_routes(search, max_routes=limit, seconds=5,
+                                       max_neighborhoods=4, native=False)
+    assert search.best['total_fee'] == expected
+    assert check_result(search.data, search.best)['valid']
+    assert all(r['candidate_idle_cars'] == 0 for r in details['neighborhoods'])
+    if limit == 5:
+        assert details['neighborhoods'][-1]['thawed_routes'] == 5
+        assert details['neighborhoods'][-1]['dispatched_in_scope'] == 5
+
+
+def test_locked_active_vehicle_prevents_rotation():
+    body, road, initial = five_line_ring()
+    body['vehicles'][0]['locked'] = True
+    search, _ = prepared(body, road, initial)
+    details = reoptimize_joint_routes(search, seconds=3, native=False)
+    assert search.best['total_fee'] == '95.00'
+    assert all('V0' not in row['thawed_vehicle_ids'] for row in details['neighborhoods'])
+
+
+def prefix_barrier():
+    # Synthetic economics matching the documented prefix amounts. No
+    # historical route, provider measurements or actual store data are used.
+    body, road = problem(n=21, cars=1, capacity=21)
+    prices = ['148'] * 11 + ['153', '216'] + ['152'] * 7 + ['156.50']
+    for task, price in zip(body['tasks'], prices):
+        task['common_unit_price'] = price
+    for edge in road.matrix.values():
+        edge['meters'] = 5000000
+    distances = [1689540] + [10000] * 11 + [14680] + [30000] * 7 + [33810]
+    for i, meters in enumerate(distances):
+        road.matrix[str(i - 1) if i else 'W', str(i)]['meters'] = meters
+    body['tasks'].reverse()
+    return body, road
+
+
+def test_given_prefix_order_only_breaks_even_at_stop_13():
+    body, road = prefix_barrier()
+    baseline = Decimal(plan(body, road)['total_fee'])
+    assert baseline == Decimal('3217.50')
+    for n in range(1, 22):
+        result = plan(body, road, [('V0', [str(i) for i in range(n)])])
+        assert (Decimal(result['total_fee']) < baseline) == (n >= 13)
+        if n in (12, 13, 21):
+            assert result['routes'][0]['fee'] == {12: '1799.54', 13: '1814.22', 21: '2058.03'}[n]
+
+
+def test_no_hint_growth_crosses_twelve_losing_prefixes_without_native_solver():
+    body, road = prefix_barrier()
+    search, _ = prepared(body, road, [])
+    diagnostics = reoptimize_joint_routes(search, seconds=4, native=False)
+    assert diagnostics['prefix_growth']['unprofitable_prefixes'] >= 12
+    assert diagnostics['prefix_growth']['max_depth'] == 21
+    assert search.best['total_fee'] == '2058.03'
+    assert check_result(search.data, search.best)['valid']
+
+
+def test_refill_and_detour_release_only_switch_auto_tickets():
+    body, road = problem(n=4, cars=1, capacity=3)
+    body['tasks'][0]['delivery_mode'] = 'DEDICATED_ONLY'
+    body['tasks'][1]['common_unit_price'] = '150'
+    body['tasks'][2]['common_unit_price'] = '1'
+    body['tasks'][3]['delivery_mode'] = 'COMMON_ONLY'
+    search, _ = prepared(body, road, [('V0', ['0', '2'])])
+    details = reoptimize_joint_routes(search, seconds=3)
+    assert search.best['routes'][0]['task_ids'] == ['0', '1']
+    assert {r['task_id'] for r in search.best['common']} == {'2', '3'}
+    assert search.best['total_fee'] == '112.00'
+    assert details['complete_actual_improvements'] > 0
+    assert check_result(search.data, search.best)['valid']
+
+
+def test_dedicated_only_with_no_quote_cannot_be_repaired_by_cheap_outsourcing():
+    body, road = problem()
+    body['tasks'][0].update(delivery_mode='DEDICATED_ONLY', quote_id=None)
+    search = JointSearch(normalize(body), road, 3, 12, lambda: False)
+    details = reoptimize_joint_routes(search)
+    assert details['stop_reason'] == 'NO_COMPLETE_INCUMBENT'
+    assert search.best['unassigned'] and not search.best['routes']
