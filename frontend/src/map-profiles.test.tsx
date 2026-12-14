@@ -92,7 +92,7 @@ it('编辑当前配置时留空保留 Key，显示待应用状态，点击应用
   expect(api).toHaveBeenLastCalledWith('/maps/profiles/123','PATCH',{expected_revision:8,name:'园区仓',provider:'AMAP',apply:false});
   expect(screen.getByRole('heading',{name:named.name})).toBeTruthy();
   expect(reload).not.toHaveBeenCalled();
-  expect(button('园区仓','删除').disabled).toBe(true);
+  expect(button('园区仓','删除').disabled).toBe(false);
   fireEvent.click(button('园区仓','应用'));
   await waitFor(()=>expect(reload).toHaveBeenCalledTimes(1));
   expect(api).toHaveBeenLastCalledWith('/maps/profiles/123/apply','POST',{expected_revision:9});
@@ -164,4 +164,55 @@ it('取消编辑时拦截未保存的密钥，删除需要二次确认',async()=
   click('确认删除');
   await waitFor(()=>expect(screen.queryByRole('listitem',{name:named.name})).toBeNull());
   expect(api).toHaveBeenLastCalledWith('/maps/profiles/123?expected_revision=7','DELETE');
+});
+
+it('从系统默认预选厂商并另存为自建配置，不修改默认项', async()=>{
+  api.mockResolvedValueOnce({...profiles, items:[{...system,provider:'TENCENT'}],active_provider:'TENCENT'});
+  await start();
+  fireEvent.click(button(system.name,'编辑为新配置'));
+  expect((screen.getByLabelText('地图服务') as HTMLSelectElement).value).toBe('TENCENT');
+  expect((screen.getByLabelText('腾讯 JS API Key') as HTMLInputElement).value).toBe('');
+  fill('配置名称','测试仓');
+  fill('腾讯 JS API Key','test-public');
+  click('仅保存');
+  await waitFor(()=>expect(screen.queryByRole('dialog')).toBeNull());
+  expect(api).toHaveBeenLastCalledWith('/maps/profiles','POST',{expected_revision:7,name:'测试仓',provider:'TENCENT',js_key:'test-public',apply:false});
+  expect(reload).not.toHaveBeenCalled();
+});
+
+it('删除使用中的配置需确认，取消后保持原样，待应用改名会标明当前使用的名称',async()=>{
+  api.mockResolvedValueOnce({...switched,items:[system,{...named,name:'新名称',pending:true}]});
+  await start();
+  fireEvent.click(button('新名称','删除'));
+  const dialog=within(screen.getByRole('dialog'));
+  expect(dialog.getByText(/苏州仓.*尚未应用/)).toBeTruthy();
+  expect(dialog.getAllByRole('option')).toHaveLength(1);
+  click('取消');
+  expect(api).toHaveBeenCalledTimes(1);
+  fireEvent.click(button('新名称','删除'));
+  click('切换并删除');
+  await waitFor(()=>expect(reload).toHaveBeenCalledWith(true));
+  expect(api).toHaveBeenLastCalledWith('/maps/profiles/123?expected_revision=8&replacement_id=default','DELETE');
+});
+
+it('可选择替代配置，删除失败时保留列表及选择，重试成功才刷新',async()=>{
+  const other={...named,name:'备选',id:'456',provider:'BAIDU',web_ready:false};
+  api.mockResolvedValueOnce({...switched,items:[system,named,other]});
+  await start();
+  fireEvent.click(button(named.name,'删除'));
+  expect(screen.getAllByRole('option')).toHaveLength(2);
+  fill('删除后全团队切换至','456');
+  expect(screen.getByText(/缺少服务端密钥/)).toBeTruthy();
+  api.mockRejectedValueOnce(new Error('替代配置失效'));
+  click('切换并删除');
+  expect((await screen.findByRole('alert')).textContent).toContain('替代配置失效');
+  expect(reload).not.toHaveBeenCalled();
+  expect(button(named.name,'已应用')).toBeTruthy();
+  expect(api).toHaveBeenCalledTimes(2);
+  api.mockResolvedValueOnce({...profiles,active_id:other.id,active_name:other.name,active_provider:'BAIDU',items:[system,other],revision:9});
+  click('切换并删除');
+  await waitFor(()=>expect(reload).toHaveBeenCalledWith(true));
+  expect(api).toHaveBeenLastCalledWith('/maps/profiles/123?expected_revision=8&replacement_id=456','DELETE');
+  expect(screen.queryByRole('listitem',{name:named.name})).toBeNull();
+  expect(button(other.name,'已应用').disabled).toBe(true);
 });

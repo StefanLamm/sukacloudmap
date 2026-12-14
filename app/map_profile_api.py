@@ -57,6 +57,12 @@ def find_profile(store, profile_id):
     raise ApiError(404, 'MAP_PROFILE_MISSING', '地图配置不存在，请刷新后重试。')
 
 
+def set_active(settings, store, profile_id):
+    profile = None if profile_id == 'default' else find_profile(store, profile_id)
+    resolve(settings, profile)
+    store.active = profile
+
+
 def persist(request, db, identity, store, action, profile_id, summary):
     store.revision += 1
     db.add(store)
@@ -127,19 +133,26 @@ def apply_profile(profile_id: str, payload: Revision, request: Request, identity
                   db: Session = Depends(database)):
     store = read_store(db)
     stale(store, payload.expected_revision)
-    store.active = None if profile_id == 'default' else find_profile(store, profile_id)
-    resolve(request.app.state.settings, store.active)
+    set_active(request.app.state.settings, store, profile_id)
     return persist(request, db, identity, store, 'MAP_PROFILE_APPLIED', profile_id,
                    '恢复系统默认地图接口' if not store.active else '应用已保存的地图接口配置')
 
 
 @router.delete('/{profile_id}')
 def delete_profile(profile_id: str, request: Request, expected_revision: int = Query(ge=0),
+                   replacement_id: str | None = Query(default=None, min_length=1, max_length=36),
                    identity: Identity = Depends(admin), db: Session = Depends(database)):
     store = read_store(db)
     stale(store, expected_revision)
     find_profile(store, profile_id)
+    summary = '删除地图接口配置'
     if store.active and store.active['id'] == profile_id:
-        raise ApiError(409, 'MAP_PROFILE_ACTIVE', '请先应用其他配置，再删除当前使用的配置。')
+        if replacement_id is None or replacement_id == profile_id:
+            raise ApiError(409, 'MAP_PROFILE_ACTIVE', '请为当前使用的配置选择另一条配置后再删除。')
+        # Validate and switch under the same revision and write lock as deletion.
+        set_active(request.app.state.settings, store, replacement_id)
+        summary += '并切换至' + ('其他已保存配置' if store.active else '系统默认配置')
+    elif replacement_id is not None:
+        raise ApiError(409, 'MAP_PROFILE_NOT_ACTIVE', '此配置未在使用，无需切换。请刷新后重试。')
     store.profiles = [item for item in store.profiles if item['id'] != profile_id]
-    return persist(request, db, identity, store, 'MAP_PROFILE_DELETED', profile_id, '删除地图接口配置')
+    return persist(request, db, identity, store, 'MAP_PROFILE_DELETED', profile_id, summary)

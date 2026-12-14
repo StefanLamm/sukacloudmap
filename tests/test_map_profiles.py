@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 
 from fastapi.testclient import TestClient
@@ -27,13 +28,88 @@ def test_access_and_csrf(client):
     create_member(client)
     assert client.post(URL, headers={'X-CSRF-Token':'bad'}, json=dict(name='x', expected_revision=0, provider='OPEN')).status_code == 403
     assert client.post(URL, headers={'Origin':'https://example.invalid'}, json={}).status_code == 403
-    item = save(client)['items'][1]
+    item = save(client, apply=True)['items'][1]
+    delete_path = '/' + item['id'] + '?expected_revision=1&replacement_id=default'
+    assert client.delete(URL + delete_path, headers={'X-CSRF-Token': 'bad'}).status_code == 403
     login(client, 'member', USER_PASSWORD)
     payload = dict(name='非法', provider='OPEN', expected_revision=1)
     for method, path, body in [('GET', '', None), ('POST', '', payload), ('PATCH', '/' + item['id'], payload),
                                ('POST', '/default/apply', {'expected_revision': 1}),
-                               ('DELETE', '/' + item['id'] + '?expected_revision=1', None)]:
+                               ('DELETE', '/' + item['id'] + '?expected_revision=1', None),
+                               ('DELETE', delete_path, None)]:
         assert client.request(method, URL+path, json=body).status_code == 403
+
+
+def test_delete_active_with_pending_name_switches_once_and_keeps_replacement_keys(client, settings, app):
+    login(client)
+    first = save(client, apply=True)['active_id']
+    other = save(client, 1, '备用', provider='BAIDU', js_key='PUBLIC_NEW', web_key='PRIVATE_NEW')['items'][2]['id']
+    path = URL + '/' + first
+    edit = client.patch(path, json=dict(name='改名', provider='AMAP', expected_revision=2)).json()
+    assert edit['active_name'] == '常用' and edit['items'][1]['pending']
+    with app.state.sessions() as db:
+        assert effective_settings(settings, db).road_web_key.get_secret_value() == 'PRIVATE_WEB'
+
+    response = client.delete(path, params=dict(expected_revision=3, replacement_id=other))
+    assert response.status_code == 200
+    result = response.json()
+    assert result['revision'] == 4 and result['active_id'] == other and result['active_provider'] == 'BAIDU'
+    assert [p['id'] for p in result['items']] == ['default', other]
+    assert client.get('/api/maps/config').json()['js_key'] == 'PUBLIC_NEW'
+    with app.state.sessions() as db:
+        assert effective_settings(settings, db).road_web_key.get_secret_value() == 'PRIVATE_NEW'
+        event = db.scalars(select(AuditEvent).where(AuditEvent.action == 'MAP_PROFILE_DELETED')).one()
+        assert event.entity_id == first and '切换' in event.summary
+        for value in ('PRIVATE_NEW', 'PUBLIC_NEW', 'PRIVATE_WEB'):
+            assert value not in response.text + event.summary
+
+    restored = client.delete(URL + '/' + other, params=dict(expected_revision=4, replacement_id='default')).json()
+    assert restored['revision'] == 5 and restored['active_id'] == 'default' and len(restored['items']) == 1
+    with app.state.sessions() as db:
+        store = db.get(MapProfileStore, 1)
+        assert store.active is None and store.profiles == []
+
+
+def test_invalid_or_stale_replacement_never_removes_or_switches_profiles(client, app):
+    login(client)
+    first = save(client, apply=True)['active_id']
+    saved = save(client, 1, '备用')
+    other = saved['items'][2]['id']
+    for target, replacement, status in [(first, first, 409), (first, 'missing', 404), (other, 'default', 409),
+                                        ('default', other, 404)]:
+        response = client.delete(URL + '/' + target, params=dict(expected_revision=2, replacement_id=replacement))
+        assert response.status_code == status
+        assert client.get(URL).json() == saved
+
+    # A separate edit after the delete dialog was opened invalidates its selection.
+    edited = client.patch(URL + '/' + other, json=dict(expected_revision=2, name='新备用', provider='AMAP')).json()
+    assert client.delete(URL + '/' + first, params=dict(expected_revision=2, replacement_id=other)).status_code == 409
+    assert client.get(URL).json() == edited
+    with app.state.sessions() as db:
+        store = db.get(MapProfileStore, 1)
+        store.profiles = [store.profiles[0], {**store.profiles[1], 'sealed': 'corrupt'}]
+        db.commit()
+    assert client.delete(URL + '/' + first, params=dict(expected_revision=3, replacement_id=other)).status_code == 503
+    assert client.get(URL).json() == edited
+    with app.state.sessions() as db:
+        assert effective_settings(app.state.settings, db).road_web_key.get_secret_value() == 'PRIVATE_WEB'
+        assert not db.scalar(select(AuditEvent).where(AuditEvent.action == 'MAP_PROFILE_DELETED'))
+
+
+def test_concurrent_edit_and_delete_of_active_profile_have_only_one_winner(client, app):
+    login(client)
+    first = save(client, apply=True)['active_id']
+    path = URL + '/' + first
+    with TestClient(app) as second, ThreadPoolExecutor(max_workers=2) as workers:
+        login(second)
+        edit = workers.submit(client.patch, path, json=dict(
+            expected_revision=1, name='已改名', provider='AMAP', apply=True))
+        delete = workers.submit(second.delete, path, params=dict(expected_revision=1, replacement_id='default'))
+        responses = [edit.result(), delete.result()]
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    result = client.get(URL).json()
+    assert result['revision'] == 2 and result == next(r.json() for r in responses if r.status_code == 200)
+    assert result['active_name'] == ('已改名' if edit.result().status_code == 200 else '系统默认')
 
 
 def test_save_only_edit_switch_restart_and_delete(client, settings, app, tmp_path):
