@@ -1,0 +1,63 @@
+.plan-workspace .plan-launch-actions {flex-wrap:wrap}
+.schedule-mode,.schedule-settings label {display:grid;gap:6px;color:#76553f;font-weight:600;font-size:12px}
+.schedule-mode select,.schedule-settings :is(input,select) {border:1px solid #e3cbb8;border-radius:7px;background:white;color:#563522;min-height:36px;padding:7px 10px;font:inherit;font-weight:500;max-width:100%;min-width:0}
+.schedule-mode select {width:114px}
+.plan-history-layout.scheduling {grid-template-columns:minmax(0,1fr)}
+.scheduling .plan-main {overflow:visible}
+.scheduling .plan-history {grid-template-columns:minmax(0,2fr) minmax(0,1fr)}
+.schedule,.schedule-detail {background:#fffcf8;color:#503522;border:1px solid #ecdac8;border-radius:12px;margin:16px 18px;padding:16px;min-width:0;font-size:13px}
+.schedule {container-type:inline-size}
+.schedule-head,.schedule-foot,.schedule-actions,.schedule-settings {display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.schedule-head,.schedule-foot {justify-content:space-between;gap:10px}
+.schedule-head h3 {font-size:18px;margin:0 0 4px}
+.schedule-head span,.schedule-hint,.schedule-log,.schedule-map .schedule-actions span {font-size:12px;color:#83634e}
+.schedule-head small {color:#267466}
+.schedule-actions .button,.schedule-box-tools .button {font-size:12px;min-height:32px;padding:7px 10px}
+.schedule summary,.schedule-detail summary {cursor:pointer;width:fit-content}
+.schedule-log {margin-top:10px}
+.schedule-log ol,.schedule-trial ul {max-height:150px;overflow:auto;line-height:1.9}
+.schedule-warn,.schedule-map p {padding:9px 12px;background:#fff2db;color:#924414;font-size:12px;border-radius:7px}
+.schedule-original {font-size:14px;margin:20px}
+.schedule-foot {position:sticky;bottom:0;z-index:5;background:#fff6ea;border-top:1px solid #eacfb7;padding:12px 16px;margin:14px -16px -16px;border-radius:0 0 12px 12px;box-shadow:0 -4px 10px #6b320008}
+.schedule-foot span {font-variant-numeric:tabular-nums;font-size:12px}
+.schedule-settings label {width:160px;flex:1 1 160px;min-width:0}
+.schedule-settings label:first-child {flex:1.4 1 185px}
+.schedule-settings label:last-child {flex:2 1 210px}
+.schedule-settings {gap:12px}
+.schedule-hint {line-height:1.6;margin:8px 0}
+.schedule-trial {border-top:1px solid #ede0d2;margin:16px 0;padding-top:12px}
+.schedule-compare dl {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(196px,100%),1fr));gap:8px}
+.schedule-compare dl div {padding:10px;background:white;border:1px solid #ead9ca;border-radius:8px;font-size:12px;line-height:1.65}
+.schedule-compare dd {margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.schedule-compare dt,.schedule-compare dd+dd {color:#866046}
+.schedule-map {margin-top:10px}
+.schedule-map .schedule-actions {margin:12px 0;gap:10px 16px}
+.schedule-map label {display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+.schedule-map label input {accent-color:#a34516;margin:0}
+.schedule-map .map-viewport {isolation:isolate}
+.schedule-box,.schedule-box-tools {position:absolute;z-index:1050}
+.schedule-box-tools {top:13px;left:13px;display:grid;gap:4px;justify-items:start}
+.schedule-box-tools small {background:white;color:#392113;padding:3px;border-radius:3px}
+.schedule-box {inset:0;cursor:crosshair;touch-action:none;user-select:none;overflow:hidden}
+.schedule-box i {display:block;position:absolute;outline:2px solid #1f6288;background:#08659328}
+@media(max-width:760px){
+  .scheduling .plan-history {grid-template-columns:minmax(0,1fr)}
+  .schedule,.schedule-detail {margin:10px 6px;padding:10px}
+  .schedule-foot {margin:10px -10px -10px;padding:10px}
+  .schedule-actions {gap:5px}
+  .schedule-actions .button {padding-inline:7px}
+  .schedule-foot .schedule-actions {width:100%}
+  .schedule-foot button {flex:1 0 auto}
+}
+
+.plan-history-layout.scheduling .plan-main > .panel-toolbar {flex-wrap:wrap}
+.plan-history-layout.scheduling .plan-main > .panel-toolbar .toolbar-actions {min-width:0;max-width:100%;flex-wrap:wrap}
+.scheduling select[aria-label="人工调整来源版本"] {
+  flex:1 1 180px;min-width:0;max-width:100%;min-height:38px;background:#fffaf6;color:#6b381b;
+  border:1px solid #e7ceba;border-radius:7px;padding:6px 8px;font-size:13px;
+}
+@media(max-width:760px){
+  .plan-history-layout.scheduling .plan-main > .panel-toolbar .toolbar-actions {width:100%;gap:6px}
+  .plan-history-layout.scheduling .plan-main > .panel-toolbar .toolbar-actions .button {flex:1 1 100px;font-size:12px;padding:7px;min-width:0}
+  .scheduling select[aria-label="人工调整来源版本"] {flex-basis:100%}
+}

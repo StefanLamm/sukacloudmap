@@ -5,11 +5,12 @@ import {ErrorMessage,Spinner} from './ui';
 import {AMapConfig,AMapSDK,MapInstance,LngLat,Overlay,loadAMap} from './amap-sdk';
 import {gcjPath,gcjPoint} from './map-coordinates';
 import {locationFields} from './location-value';
+import {MapSelection} from './map-selection';
 import {MapViewport} from './map-viewport';
 import type {LocationMapProps,LocationValue,MapPoint} from './location-map';
 
 type Place=LocationValue&{name:string;address:string;match_level?:string};
-export function AMapLocationMap({config,points=[],lines=[],value,onChange,disabled=false,label='位置地图'}:LocationMapProps&{config:AMapConfig}){
+export function AMapLocationMap({config,onBoxSelect,points=[],lines=[],value,onChange,disabled=false,label='位置地图'}:LocationMapProps&{config:AMapConfig}){
   const container=useRef<HTMLDivElement>(null);const map=useRef<MapInstance|null>(null);const sdk=useRef<AMapSDK|null>(null);
   const onChangeRef=useRef(onChange);onChangeRef.current=disabled?undefined:onChange;
   const valueRef=useRef(value);valueRef.current=value;const generation=useRef(0);const lastFocus=useRef('');
@@ -46,6 +47,7 @@ export function AMapLocationMap({config,points=[],lines=[],value,onChange,disabl
       const marker=new AMap.Marker({position,content:icon,anchor:'center',draggable:Boolean(onChange)&&!disabled,title:point.name,bubble:false});
       marker.on('dragend',()=>choose(marker.getPosition(),'高德地图拖拽校正'));
       if(!onChange)marker.on('click',()=>{
+        if(point.onPick)return point.onPick();
         const popup=document.createElement('div');popup.className='amap-location-info';const title=document.createElement('strong');title.textContent=(point.code?point.code+' · ':'')+point.name;
         const address=document.createElement('p');address.textContent=String(point.address??'');popup.append(title,address);info.setContent(popup);info.open(instance,position);
       });
@@ -53,8 +55,8 @@ export function AMapLocationMap({config,points=[],lines=[],value,onChange,disabl
     }
     for(const line of lines){
       const path=gcjPath(line.coordinates,line.crs);if(path.length<2)continue;positions.push(...path);
-      const polyline=new AMap.Polyline({path,strokeColor:line.color,strokeWeight:6,strokeOpacity:.85,showDir:true,isOutline:true,outlineColor:'#fff',borderWeight:1,bubble:false});
-      polyline.on('click',event=>{if(event.lnglat){const title=document.createElement('div');title.textContent=line.label;info.setContent(title);info.open(instance,event.lnglat);}});
+      const polyline=new AMap.Polyline({path,strokeColor:line.color,strokeWeight:line.previous?8:5,strokeStyle:line.previous?'dashed':'solid',strokeOpacity:line.previous?.6:.9,showDir:!line.previous,isOutline:true,outlineColor:'#fff',borderWeight:1,bubble:false});
+      polyline.on('click',event=>{if(line.onPick)return line.onPick();if(event.lnglat){const title=document.createElement('div');title.textContent=line.label;info.setContent(title);info.open(instance,event.lnglat);}});
       overlays.push(polyline);
     }
     instance.add(overlays);
@@ -78,7 +80,13 @@ export function AMapLocationMap({config,points=[],lines=[],value,onChange,disabl
     </div><p className="map-privacy">搜索文字将发送至高德地图，选择结果后保存关联位置。</p>{!config.geocoder_ready&&<ErrorMessage text="高德地址搜索尚未配置，请联系管理员。"/>}
     {results&&<div className="place-results" aria-live="polite">{results.length?results.map((place,i)=><button key={i} type="button" disabled={disabled} onClick={()=>{onChangeRef.current?.(locationFields(place));setQuery(place.name);setResults(null);}}><MapPin size={15}/><span><b>{place.name}</b><small>{place.address}{place.match_level?' · '+place.match_level:''}</small></span><span>选用</span></button>):<p>未找到匹配地点，请补充完整地址，或在地图上选点。</p>}</div>}</>}
     <ErrorMessage text={error}/><ErrorMessage text={mapError}/>
-    <MapViewport label={label} ready={Boolean(map.current)} onZoomIn={()=>map.current?.zoomIn()} onZoomOut={()=>map.current?.zoomOut()} onResize={()=>map.current?.resize?.()}><div className="location-map-canvas amap-map-canvas" role="region" aria-label={label+'画布'} ref={container}/></MapViewport>
+    <MapViewport label={label} ready={Boolean(map.current)} onZoomIn={()=>map.current?.zoomIn()} onZoomOut={()=>map.current?.zoomOut()} onResize={()=>map.current?.resize?.()}><div className="location-map-canvas amap-map-canvas" role="region" aria-label={label+'画布'} ref={container}/>
+      {onBoxSelect&&ready>0&&<MapSelection onSelect={onBoxSelect} canvas={container} project={()=>points.flatMap(p=>{
+        const pos=gcjPoint(p);if(!p.onPick||!pos)return [];
+        const pixel=map.current?.lngLatToContainer?.(pos);
+        if(!pixel)throw Error();
+        return [{id:p.id,x:pixel.getX(),y:pixel.getY()}];
+      })}/>}</MapViewport>
     {!loaded&&!mapError&&<div className="map-loading"><Spinner/> 正在加载高德地图，连接较慢时会自动重试</div>}
     {mapError&&<button type="button" className="text-button" onClick={()=>setReload(n=>n+1)}>重新加载地图</button>}
     <div className="map-caption">{onChange?<><span>拖动地图、点击选点或拖拽标记；调整后请核对文字地址。</span><button type="button" className="text-button" disabled={disabled||!map.current} onClick={()=>{if(map.current)choose(map.current.getCenter(),'高德地图中心选点');}}>使用地图中心</button></>:<span>{loaded?'已显示':'线路数据包含'} {associated} 个位置、{pathCount} 段道路轨迹{points.length>associated?`，${points.length-associated} 条资料尚未关联坐标`:''}。箭头表示行驶方向。</span>}</div>

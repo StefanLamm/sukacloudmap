@@ -20,7 +20,7 @@ type Baidu = {
   Map:new(canvas:HTMLElement)=>{
     addEventListener(name:string,fn:(e:{point?:BaiduPoint})=>void):void;
     centerAndZoom(point:BaiduPoint,zoom:number):void;
-    getCenter():BaiduPoint;
+    pointToPixel?(p:BaiduPoint):{x:number;y:number};getCenter():BaiduPoint;
     setViewport(points:BaiduPoint[],options:Options):void;
     zoomIn():void;zoomOut():void;checkResize?():void;
     addOverlay(overlay:BaiduOverlay):void;clearOverlays():void;destroy?():void;
@@ -41,7 +41,7 @@ type Tencent = {
   LatLngBounds:new(sw:TencentPoint,ne:TencentPoint)=>unknown;
   Map:new(canvas:HTMLElement,options:Options)=>{
     on(name:string,fn:(event:{latLng?:TencentPoint})=>void):void;
-    getCenter():TencentPoint;setCenter(point:TencentPoint):void;
+    projectToContainer?(p:TencentPoint):{x:number;y:number};getCenter():TencentPoint;setCenter(point:TencentPoint):void;
     getZoom():number;setZoom(level:number):void;fitBounds(bounds:unknown,options:Options):void;
     resize?():void;destroy():void;
   };
@@ -118,7 +118,7 @@ export function mapFeatures(points:MapPoint[],lines:MapLine[],target:VendorConfi
   const pins=points.flatMap(p=>{
     const location=position(p.longitude,p.latitude,p.crs,target);
     const description=[p.code,p.name,p.address].filter(Boolean).join(' · ');
-    return location?[{location,description,icon:pinIcon(p)}]:[];
+    return location?[{location,description,icon:pinIcon(p),...(p.onPick?{id:p.id,onPick:p.onPick}:{})}]:[];
   });
   const paths=lines.flatMap(line=>{
     const path:Coordinate[]=[];
@@ -127,7 +127,7 @@ export function mapFeatures(points:MapPoint[],lines:MapLine[],target:VendorConfi
       if(!p)return []; // No straight-line bridge over a missing segment.
       path.push(p);
     }
-    return path.length>=2?[{path,color:line.color,description:line.label}]:[];
+    return path.length>=2?[{path,color:line.color,description:line.label,...(line.onPick?{onPick:line.onPick,previous:line.previous}:{})}]:[];
   });
   const positions=pins.map(p=>p.location).concat(paths.flatMap(p=>p.path));
   const bounds=positions.reduce(([x,y,u,v],[lng,lat])=>
@@ -138,13 +138,14 @@ export function mapFeatures(points:MapPoint[],lines:MapLine[],target:VendorConfi
 
 function pinIcon(point:MapPoint){
   const color=point.color&&/^#[0-9a-f]{6}$/i.test(point.color)?point.color:'#cf671f';
-  const label=point.markerLabel&&/^(仓|[0-9]{1,4})$/.test(point.markerLabel)?point.markerLabel:'●';
+  const label=point.markerLabel&&/^(仓|✓|[0-9]{1,4})$/.test(point.markerLabel)?point.markerLabel:'●';
   const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="14" stroke="#fff" stroke-width="2" fill="${color}"/><text x="16" y="20" fill="#fff" font-family="sans-serif" font-weight="bold" text-anchor="middle" font-size="${label.length>3?9:12}">${label}</text></svg>`;
   return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
 }
 
 type Callbacks = {pick:(p:Coordinate,action:string)=>void;loaded:()=>void;inspect:(text:string)=>void};
 export type VendorMap = {
+  project?:(pt:Coordinate)=>{x:number;y:number}|undefined;
   center:()=>Coordinate;zoom:(step:number)=>void;resize:()=>void;destroy:()=>void;
   render:(data:ReturnType<typeof mapFeatures>,editable:boolean)=>void;
 };
@@ -159,20 +160,21 @@ export function createVendorMap(sdk:SDK,canvas:HTMLElement,events:Callbacks):Ven
     map.addEventListener('click',e=>{if(e.point)events.pick(read(e.point),'点击选点');});
     map.centerAndZoom(new B.Point(120.58,31.30),11);
     return {
+      project:p=>map.pointToPixel?.(point(p)),
       center:()=>read(map.getCenter()),zoom:step=>step>0?map.zoomIn():map.zoomOut(),
       resize:()=>map.checkResize?.(),destroy:()=>{map.clearOverlays();map.destroy?.();},
       render({pins,paths,bounds},editable){
         map.clearOverlays();
         for(const line of paths){
-          const overlay=new B.Polyline(line.path.map(point),{strokeWeight:6,strokeOpacity:.85,strokeColor:line.color});
-          overlay.addEventListener('click',()=>events.inspect(line.description));
+          const overlay=new B.Polyline(line.path.map(point),{strokeWeight:line.previous?8:5,strokeStyle:line.previous?'dashed':'solid',strokeOpacity:line.previous?.6:.9,strokeColor:line.color});
+          overlay.addEventListener('click',line.onPick??(()=>events.inspect(line.description)));
           map.addOverlay(overlay);
         }
         for(const p of pins){
           const icon=new B.Icon(p.icon,new B.Size(32,32),{anchor:new B.Size(16,16)});
           const marker=new B.Marker(point(p.location),{icon,enableDragging:editable});
           if(editable)marker.addEventListener('dragend',()=>events.pick(read(marker.getPosition()),'拖拽校正'));
-          else marker.addEventListener('click',()=>events.inspect(p.description));
+          else marker.addEventListener('click',p.onPick??(()=>events.inspect(p.description)));
           map.addOverlay(marker);
         }
         if(bounds&&previous!==bounds.join()){
@@ -193,23 +195,24 @@ export function createVendorMap(sdk:SDK,canvas:HTMLElement,events:Callbacks):Ven
   map.on('tilesloaded',events.loaded);
   map.on('click',e=>{if(e.latLng)events.pick(read(e.latLng),'点击选点');});
   return {
+    project:p=>map.projectToContainer?.(point(p)),
     center:()=>read(map.getCenter()),zoom:step=>map.setZoom(map.getZoom()+step),
     resize:()=>map.resize?.(),destroy:()=>{clear();map.destroy();},
     render({pins,paths,bounds}){
       clear();
       if(paths.length){
-        const styles=Object.fromEntries(paths.map((p,i)=>[i,new T.PolylineStyle({color:p.color,width:6})]));
+        const styles=Object.fromEntries(paths.map((p,i)=>[i,new T.PolylineStyle({color:p.color,width:p.previous?9:5,...(p.previous?{dashArray:[7,5]}:{})})]));
         const geometries=paths.map((p,i)=>({id:String(i),styleId:String(i),paths:p.path.map(point)}));
         const overlay=new T.MultiPolyline({map,styles,geometries});
         layers.push(overlay);
-        overlay.on('click',e=>events.inspect(paths[Number(e.geometry.id)].description));
+        overlay.on('click',e=>{const item=paths[Number(e.geometry.id)];if(item.onPick)item.onPick();else events.inspect(item.description);});
       }
       if(pins.length){
         const styles=Object.fromEntries(pins.map((p,i)=>[i,new T.MarkerStyle({width:32,height:32,anchor:{x:16,y:16},src:p.icon})]));
         const geometries=pins.map((p,i)=>({id:String(i),styleId:String(i),position:point(p.location)}));
         const overlay=new T.MultiMarker({map,styles,geometries});
         layers.push(overlay);
-        overlay.on('click',e=>events.inspect(pins[Number(e.geometry.id)].description));
+        overlay.on('click',e=>{const item=pins[Number(e.geometry.id)];if(item.onPick)item.onPick();else events.inspect(item.description);});
       }
       if(bounds&&previous!==bounds.join()){
         previous=bounds.join();

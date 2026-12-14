@@ -502,6 +502,11 @@ def optimize_legacy(body, road, budget_seconds=15, seed=0, cancelled=lambda: Fal
     production_control = production_search_control(road, cancelled=cancelled)
     count_limited = not getattr(road, 'production_planning', False)
     data = normalize(body); tasks = data['tasks']; start = time.monotonic(); evaluations = 0; failures = 0
+    truck_reference = getattr(road, 'truck_reference_only', False)
+    def blocked(route):
+        # Keep every evidence warning on the selected route. Only search may
+        # rank a truck reference, never the independent confirmation gate.
+        return any(not truck_reference or error['code'] != 'ROAD_TIME_UNVERIFIED' for error in route['errors'])
     common_ids = {i for i, t in tasks.items() if t['common_unit_price'] is not None}
     unassigned = set(tasks) - common_ids; reasons = {}; candidates = []
     best = assemble(data, [], common_ids, unassigned)
@@ -514,14 +519,15 @@ def optimize_legacy(body, road, budget_seconds=15, seed=0, cancelled=lambda: Fal
     def control():
         if production_control is not None: production_control()
         if cancelled(): raise StopSearch('CANCELLED')
-        if time.monotonic() - start >= search_seconds: raise StopSearch('TIME_BUDGET')
+        io = getattr(road, 'io_seconds', 0) if truck_reference else 0
+        if time.monotonic() - start - io >= search_seconds: raise StopSearch('TIME_BUDGET')
         if count_limited and evaluations >= max_evaluations: raise StopSearch('CANDIDATE_BUDGET')
     def evaluate(v, ids):
         nonlocal evaluations, failures
         control(); evaluations += 1
         if diagnostics is not None:diagnostics.counts['evaluated_candidates'] += 1
         r = evaluate_route(data, v['id'], ids, road, control)
-        if r['errors']:
+        if blocked(r):
             failures += 1
             if diagnostics is not None:diagnostics.reject(r['errors'])
             for i in ids: reasons[i] = '；'.join(dict.fromkeys(e['message'] for e in r['errors']))
@@ -539,7 +545,9 @@ def optimize_legacy(body, road, budget_seconds=15, seed=0, cancelled=lambda: Fal
                 for i,t in tasks.items():
                     if t['warehouse_id']==v['warehouse_id']:reasons[i]=exc.message
         cars=ready
-    exact = len(tasks) <= 8 and len(cars) <= 8
+    # A live truck receipt is bound to the exact vehicle and departure.
+    # Avoid factorial external requests when the same edge cannot be reused.
+    exact = len(tasks) <= (4 if truck_reference else 8) and len(cars) <= 8
     def rank(result):
         return (len(result['unassigned']), Decimal(result['total_fee']), len(result['routes']))
     def keep_candidate(candidate):
@@ -566,7 +574,7 @@ def optimize_legacy(body, road, budget_seconds=15, seed=0, cancelled=lambda: Fal
                     for i in sorted(group,key=lambda i:(tasks[i]['common_unit_price'] is not None,tasks[i].get('latest_arrival_at') or tasks[i]['close_at'],i)):
                         if pieces+tasks[i]['pieces']>v['max_pieces']:continue
                         trial=evaluate(v,chain+[i])
-                        if not trial['errors']:chain=chain+[i];pieces+=tasks[i]['pieces']
+                        if not blocked(trial):chain=chain+[i];pieces+=tasks[i]['pieces']
             for v in cars:
                 for (wh, _), group in sorted(groups.items()):
                     if wh != v['warehouse_id']: continue
@@ -617,7 +625,7 @@ def optimize_legacy(body, road, budget_seconds=15, seed=0, cancelled=lambda: Fal
                             pending_routes=selected+[winner]
                     for first in available[:4]:
                         chain = [first]; r = evaluate(v, chain)
-                        if r['errors']: continue
+                        if blocked(r): continue
                         consider(r)
                         used_pieces = tasks[first]['pieces']
                         pool = [i for i in available if tasks[i]['signature'] == tasks[first]['signature'] and i != first]
@@ -627,7 +635,7 @@ def optimize_legacy(body, road, budget_seconds=15, seed=0, cancelled=lambda: Fal
                             extended = None
                             for i in fitting[:3]:
                                 trial = evaluate(v, chain + [i])
-                                if not trial['errors']: extended = (i, trial); break
+                                if not blocked(trial): extended = (i, trial); break
                             if extended is None: break
                             i, r = extended; chain = chain + [i]; pool.remove(i); used_pieces += tasks[i]['pieces']
                             consider(r)
@@ -667,7 +675,7 @@ def optimize_legacy(body, road, budget_seconds=15, seed=0, cancelled=lambda: Fal
                          'seed': seed, 'stop_reason': stop_reason, 'candidate_count': evaluations,
                          'elapsed_seconds': round(time.monotonic() - start, 4), 'budget_seconds': budget_seconds,
                          'search_budget_seconds': search_seconds,
-                         'all_common_baseline': baseline, 'optimality_proven': exact and not failures and stop_reason == 'SEARCH_COMPLETED',
+                         'all_common_baseline': baseline, 'optimality_proven': not truck_reference and exact and not failures and stop_reason == 'SEARCH_COMPLETED',
                          'infeasibility_proven': False, 'road_stats': road.stats()}
     return best
 

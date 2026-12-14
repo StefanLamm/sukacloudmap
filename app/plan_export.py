@@ -4,6 +4,7 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from app.delivery_modes import DELIVERY_MODE_LABELS
 from app.routing_engine import normalize
+from app.plan_modes import MODE_LABELS, PROVIDERS
 
 
 def export_xlsx(plan):
@@ -24,8 +25,8 @@ def export_xlsx(plan):
         row.get('fee') is not None for row in [*result['routes'], *result['common']])
     total_label = ('已核算小计（元，费用不完整）' if not complete else
                    '驾车参考费用（元）' if result['road_source'] == 'DRIVING' else '总费用（元）')
-    provider = result.get('algorithm', {}).get('road_provider')
-    provider_name = {'AMAP': '高德地图', 'BAIDU': '百度地图', 'TENCENT': '腾讯地图'}.get(provider, '未知')
+    provider = plan.get('road_provider') or result.get('algorithm', {}).get('road_provider')
+    provider_name = PROVIDERS.get(provider, '未知')
     if result['road_source'] in {'FIXTURE', 'COMMON_ONLY'}:
         provider_name = '无外部算路'
     sheet('版本与汇总',['项目','值'],[
@@ -36,6 +37,12 @@ def export_xlsx(plan):
         ['共配费用（元）',result['check']['common_fee']],[total_label,result['total_fee']],['费用完整',str(complete)],['未分配任务',len(result['unassigned'])],
         ['计算引擎',result['engine_version']],['停止原因',result.get('algorithm',{}).get('stop_reason','')],
         *([['算路服务', provider_name]] if provider else []),
+        ['当前版本地图厂商', PROVIDERS.get(provider, '未知')],
+        ['路径规划方式', MODE_LABELS.get(plan.get('route_mode'), '历史方式未知')],
+        ['来源总规划', f"V{plan['root_version']}" if plan.get('root_version') else '未知'],
+        ['直接来源方案ID', plan.get('parent_id') or '无'],
+        ['道路核验状态', {'VERIFIED':'已核验','REFERENCE':'普通驾车参考，未核验货车限行和发车时刻',
+          'UNVERIFIED':'未核验，不可确认执行','COMMON_ONLY':'全共配，无专车路段','FIXTURE':'测试样例'}.get(plan.get('verification_status'),'未知')],
         ['计价依据','所选版本的冻结报价。费用不完整时仅列已核算小计，不能用于比较整单费用。'],
         ['说明','DRIVING为普通驾车参考，未核验货车限行及计划发车时刻；FIXTURE为固定测试道路。草稿或校验失败的方案不能确认执行。金额为十进制文本，按所选版本冻结值导出。']])
     sheet('专车线路',['车辆ID','车牌','仓库ID','门店顺序','件数','米数','费用（元）','道路已核验'],[

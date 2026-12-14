@@ -22,6 +22,7 @@ from app.map_profile_api import router as map_profile_router
 from app.map_profiles import effective_provider
 from app.map_service import MapSearchService
 from app.planning_api import router as planning_router
+from app.dispatch_api import router as dispatch_router
 from app.plan_api import router as plan_router
 from app.plan_service import PlanningRunner
 from app.location_tasks import LocationRunner
@@ -150,6 +151,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(map_proxy_router)
     app.include_router(planning_router)
     app.include_router(plan_router)
+    app.include_router(dispatch_router)
 
     @app.get('/api/runtime')
     def runtime_info():

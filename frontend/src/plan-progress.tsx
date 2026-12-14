@@ -3,7 +3,7 @@ import {api} from './api';
 import {deepPlanningStages,planningStageIndex,planningProgressDetails,progressFee,elapsedTimeText,type PlanningProgress} from './plan-metrics';
 import {defaultWallSeconds,waitLimitText,type WallWaitPolicy} from './plan-budget';
 
-export type Job={id:string;progress_cursor?:number;status:string;kind:string;budget_seconds?:number;wall_budget_seconds?:number;cancel_requested:boolean;plan_id:string|null;error_message:string|null;created_at?:string;server_now?:string;progress?:PlanningProgress|null};
+export type Job={route_mode?:'DRIVING'|'TRUCK'|null;id:string;progress_cursor?:number;status:string;kind:string;budget_seconds?:number;wall_budget_seconds?:number;cancel_requested:boolean;plan_id:string|null;error_message:string|null;created_at?:string;server_now?:string;progress?:PlanningProgress|null};
 function jobElapsedMs(createdAt?: string, serverNow?: string, stageElapsed?: number) {
   const created = Date.parse(createdAt ?? '');
   const server = Date.parse(serverNow ?? '');

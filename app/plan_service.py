@@ -21,7 +21,10 @@ from app.plan_queries import detail, expect_head, head, job_view, meta, verified
 from app.planning_budget import default_wall_wait_policy, planning_wall_budget_seconds
 from app.road_service import DrivingRoad, SyntheticRoad, TruckRoad
 from app.auto_dedicated import allocate_dedicated
-from app.routing_engine import RoadError, StopSearch, check_result, compare_manual, normalize, optimize, optimize_manual, recalculate
+from app.dispatch_service import allocate_dispatch
+from app.plan_modes import plan_metadata, require_service, strict_roads, with_mode
+from app.vendor_roads import TRUCK
+from app.routing_engine import RoadError, StopSearch, check_result, compare_manual, normalize, optimize, optimize_legacy, optimize_manual, recalculate
 from app.route_deep import optimize_deep
 from app.source_provenance import collect_source_provenance
 
@@ -30,6 +33,9 @@ log = logging.getLogger('suka.planning')
 
 def append_version(db, snapshot, result, actor_id, actor_name, parent=None, job_id=None, status='DRAFT', note='', *, control=None, job_status=None):
     latest_version = db.scalar(select(func.max(PlanVersion.version)).where(PlanVersion.delivery_date==snapshot.delivery_date)) or 0
+    algorithm = result.get('algorithm') or {}
+    if job_id and algorithm.get('route_mode') and not algorithm.get('root_version'):
+        algorithm['root_version'] = latest_version + 1
     body = {'schema_version': 1, 'input': verified_body(snapshot), 'input_hash': snapshot.content_hash,
             'result': result, 'snapshot_id': snapshot.id}
     row = PlanVersion(delivery_date=snapshot.delivery_date, group_id=snapshot.group_id,version=latest_version+1,
@@ -74,7 +80,9 @@ def verify_deep_result(body,result,road,was_cancelled=False,*,control=None):
     if control:
         control()
     data=normalize(body);proof=check_result(data,result,control)
-    if not result.get('fees_complete') or result.get('unassigned') or any(i['code']!='DRIVING_REFERENCE' for i in proof['issues']):
+    truck_reference = getattr(road, 'truck_reference_only', False)
+    allowed = {'ROAD_NOT_VERIFIED', 'ROAD_TIME_UNVERIFIED'} if truck_reference else {'DRIVING_REFERENCE'}
+    if not result.get('fees_complete') or result.get('unassigned') or any(i['code'] not in allowed for i in proof['issues']):
         raise ApiError(422,'DEEP_NO_FEASIBLE_PLAN','尚未找到覆盖全部门店且通过费用与配送限制校验的方案，请核对资料后重试。',proof['issues'])
     if result.get('check')!=proof:
         raise ApiError(422,'DEEP_RESULT_INTEGRITY','深度规划结果复核不一致，未保存新方案。')
@@ -83,6 +91,10 @@ def verify_deep_result(body,result,road,was_cancelled=False,*,control=None):
         if validation.get('mode')!='COMMON_ONLY_VALIDATED' or validation.get('fresh') is not False or validation.get('selected_segments')!=0:
             raise ApiError(422,'DEEP_ROAD_RECEIPT','全共配方案不能标记为专车道路实时复核。')
         return
+    if truck_reference and (result.get('confirmable') is not False or result.get('road_source') != 'UNVERIFIED'
+            or validation.get('mode') != 'TRUCK_REFERENCE' or validation.get('fresh') is not True
+            or validation.get('selected_segments') != sum(len(r['segments']) for r in result['routes'])):
+        raise ApiError(422, 'TRUCK_REFERENCE_SCOPE', '货车路线尚未核验计划发车时间和限行，不能作为已核验方案。')
     if not isinstance(road,DrivingRoad):return
     if result.get('road_source')!='DRIVING' or result.get('confirmable') is not False:
         raise ApiError(422,'DEEP_DRIVING_SCOPE','普通驾车参考不能标记为已核验货车执行方案。')
@@ -176,10 +188,17 @@ def _verify_current_job_roads(result, road, control=None):
                 expected = road.provider_request(request['origin'], request['destination'])
                 measured = road.batch_receipt(content_hash(expected))
                 if (measured is None or not _same_driving_service(request, expected)
-                        or not _same_driving_service(measured.get('request'), expected)):
+                        or not _same_driving_service(measured.get('request'), expected)
+                        or segment.get('source') != 'DRIVING' or segment.get('verified') is not False):
                     raise ApiError(422, 'CURRENT_ROAD_REQUIRED', '本轮道路与当前地图服务不一致，未保存新方案。')
             else:
                 measured = road.local.get(content_hash(request))
+                endpoint, policy = TRUCK[road.provider]
+                if (request.get('source') != 'LIVE' or request.get('endpoint') != endpoint
+                        or request.get('strategy') != policy or segment.get('source') != 'LIVE'
+                        or measured is None or measured.get('evidence_hash') != segment.get('evidence_hash')
+                        or measured.get('verified') != segment.get('verified')):
+                    raise ApiError(422, 'CURRENT_ROAD_REQUIRED', '货车道路与本轮地图服务回执不一致，未保存新方案。')
             if (measured is None or measured.get('received_at', 0) < road.batch_started_at
                     or any(segment.get(k) != measured.get(k) for k in ('meters','seconds','received_at','polyline'))):
                 raise ApiError(422,'CURRENT_ROAD_REQUIRED','参与核算的道路不属于本轮地图服务回执，未保存新方案。')
@@ -436,6 +455,14 @@ class PlanningRunner:
                 # Each worker can live across many profile changes. Resolve once
                 # per attempt so an in-flight route never mixes provider keys.
                 job_settings = effective_settings(self.settings, db)
+                admitted_mode = payload.get('route_mode')
+                if admitted_mode is None and execution:
+                    admitted_mode = json.loads(execution.identity_json).get('mode')
+                if admitted_mode is not None:
+                    job_settings = with_mode(job_settings, admitted_mode)
+                strict = payload.get('strict_mode', False)
+                if strict and payload.get('road_provider') == job_settings.road_provider:
+                    require_service(job_settings)
                 if execution:
                     producer = identity(job, snapshot, payload, job_settings)
                     recovery = check_contract(execution, producer)
@@ -453,7 +480,20 @@ class PlanningRunner:
                     history = load_history(db, job, snapshot, body)
                     incumbent_result = history.latest_result
                 elif payload.get('parent_id'):
-                    parent_result = verified_body(db.get(PlanVersion, payload['parent_id']))['result']
+                    parent = db.get(PlanVersion, payload['parent_id'])
+                    if (not parent or parent.snapshot_id != snapshot.id or parent.delivery_date != job.delivery_date
+                            or parent.group_id != job.group_id):
+                        raise ApiError(422, 'SNAPSHOT_MISMATCH', '来源方案与当前规划任务不一致，请重新选择方案。')
+                    saved = verified_body(parent)
+                    if (saved.get('snapshot_id') != snapshot.id or saved.get('input_hash') != snapshot.content_hash
+                            or saved.get('input') != body or body.get('delivery_date') != snapshot.delivery_date
+                            or body.get('group_id') != snapshot.group_id):
+                        raise ApiError(422, 'SNAPSHOT_MISMATCH', '来源方案与冻结输入不一致，请重新规划。')
+                    parent_result = saved['result']
+                    origin = plan_metadata(db, parent, parent_result)
+                    if payload.get('route_mode') and (origin['route_mode'] != job_settings.planning_route_mode
+                            or origin['root_version'] != payload.get('root_version')):
+                        raise ApiError(409, 'ROAD_POLICY_CHANGED', '来源总规划与人工任务的路径方式不一致，请重新提交。')
             heartbeat_thread=threading.Thread(target=heartbeat,name='suka-planning-heartbeat',daemon=True);heartbeat_thread.start()
             last_poll = [0, False]
             def cancelled():
@@ -466,6 +506,8 @@ class PlanningRunner:
             def publication_deadline():
                 if time.monotonic()>=wall_deadline or epoch_now()>=wall_state['deadline_epoch']:raise StopSearch('WALL_BUDGET')
             def wall_control():
+                if getattr(road, 'service_error', None):
+                    raise road.service_error
                 publication_deadline()
                 if cancelled():raise StopSearch('CANCELLED')
             last_progress=[0,None]
@@ -487,6 +529,9 @@ class PlanningRunner:
             road = SyntheticRoad(normalize(body)) if job_settings.planning_road_source == 'TEST_GRID' else adapter(
                 job_settings,cancelled=cancelled,fresh_only=True,
                 production_planning=True,wall_deadline=wall_deadline,network_control=wall_control)
+            if strict:
+                strict_roads(road)
+            truck_reference = strict and job_settings.planning_route_mode == 'TRUCK' and job_settings.planning_road_source == 'LIVE'
             road.adaptive_budget = self.settings.planning_adaptive_budget
             preparation_seconds=time.monotonic()-job_started
             search_started = time.monotonic()
@@ -522,9 +567,18 @@ class PlanningRunner:
                     deep_options['deadline_limited_candidates'] = True
                 search_start_wait = wait_audit()['total_wait_elapsed_seconds']
                 from app.planning_trace import job_trace
-                with job_trace(self.settings, job_id, execution.generation if execution else 0, body, road):
-                    result = optimize_deep(body, road, available, payload['seed'], cancelled,
-                                           **deep_options)
+                with job_trace(job_settings, job_id, execution.generation if execution else 0, body, road):
+                    if truck_reference:
+                        road.truck_reference_only = True
+                        progress({'stage': 'SEARCH', 'message': '使用货车接口计算参考线路，计划发车时间和限行尚未核验'})
+                        result = optimize_legacy(body, road, available, payload['seed'], cancelled)
+                        count = sum(len(r['segments']) for r in result['routes'])
+                        result['algorithm']['final_validation'] = dict(
+                            mode='TRUCK_REFERENCE' if count else 'COMMON_ONLY_VALIDATED',
+                            fresh=bool(count), selected_segments=count, actual_calls=road.calls)
+                    else:
+                        result = optimize_deep(body, road, available, payload['seed'], cancelled,
+                                               **deep_options)
                 search_finished = time.monotonic()
                 algorithm = result.get('algorithm', {})
                 first = algorithm.get('diagnostics', {}).get('first_complete_elapsed_seconds')
@@ -540,18 +594,30 @@ class PlanningRunner:
                     wall_control()
                     elapsed=time.monotonic()-started
                     if elapsed-max(0,float(getattr(road,'io_seconds',0))-started_io)>payload['budget_seconds']:raise StopSearch('TIME_BUDGET')
-                try: result = allocate_dedicated(body,payload['draft'],road,control,optimize_routes=payload.get('optimize_routes',False))
+                try:
+                    if payload.get('locks') is not None or payload.get('optimize_remaining'):
+                        result = allocate_dispatch(body, payload['draft'], road, control,
+                                                   optimize_routes=payload.get('optimize_routes', False),
+                                                   optimize_remaining=payload.get('optimize_remaining', False),
+                                                   locks=payload.get('locks'))
+                    else:
+                        result = allocate_dedicated(body,payload['draft'],road,control,optimize_routes=payload.get('optimize_routes',False))
                 except StopSearch as exc:
                     raise ApiError(409,exc.reason,'重算已停止，人工选择已保留在浏览器，尚未保存新版本。')
                 search_finished = time.monotonic()
                 result['algorithm']['road_stats'] = road.stats()
                 if parent_result: compare_manual(result,parent_result)
+            if getattr(road, 'service_error', None):
+                raise road.service_error
+            if truck_reference and result['routes']:
+                result.update(confirmable=False, execution_scope='REFERENCE_ONLY')
             if self.settings.planning_road_source == 'TEST_GRID':
                 result['confirmable']=False;result['road_source']='FIXTURE';result['execution_scope']='TEST_ONLY'
             _verify_current_job_roads(result, road, publication_deadline)
             if job.kind == 'OPTIMIZE':
                 if (isinstance(road, DrivingRoad) and road.fresh_only and road.calls
-                        and not road.stats()['job_measured_directions']):
+                        and not road.stats()['job_measured_directions']
+                        and not (strict and road.no_path_count and not road.failures)):
                     code = 'CURRENT_AMAP_UNAVAILABLE' if job_settings.road_provider == 'AMAP' else 'CURRENT_ROAD_UNAVAILABLE'
                     raise ApiError(502, code, '本轮地图服务未返回可用道路，未生成替代方案，请稍后重试。')
                 verify_deep_result(body,result,road,cancelled(),control=publication_deadline)
@@ -560,7 +626,8 @@ class PlanningRunner:
                 progress({'stage':'SAVING','message':'校验完成，正在保存最低费用可行方案','best_fee':result['total_fee']})
             result.setdefault('algorithm',{}).update(
                 source_provenance=collect_source_provenance(),
-                road_provider=job_settings.road_provider,
+                road_provider=job_settings.road_provider, route_mode=job_settings.planning_route_mode,
+                root_version=payload.get('root_version'), strict_mode=strict,
                 requested_compute_budget_seconds=compute_budget,
                 job_wall_budget_seconds=wall_budget,
                 job_wall_deadline=wall_deadline,
@@ -604,10 +671,10 @@ class PlanningRunner:
                               if payload.get('parent_id') else latest)
                     if wall_publication_gate(current,result):db.commit();return
                     result['algorithm']['cancelled_verified_retained'] = bool(stopped and result_verified)
-                    current.result=encode(result)
                     append_version(db,snapshot,result,current.created_by,current.created_by_name,parent,current.id,
                                    note=payload.get('note') or ('取消前保留的完整结果' if stopped else '自动规划' if current.kind=='OPTIMIZE' else '人工调整重算'),
                                    job_status='CANCELLED' if stopped else 'COMPLETED', control=publication_deadline)
+                    current.result=encode(result)
                     publication_deadline()
                     current.status='CANCELLED' if stopped else 'COMPLETED'
                     current.finished_at=now()
@@ -624,6 +691,8 @@ class PlanningRunner:
                 current.finished_at=now()
                 db.commit()
         except Exception as exc:
+            if getattr(road, 'service_error', None):
+                exc = road.service_error
             if isinstance(exc,StopSearch):
                 exc=ApiError(409,exc.reason,'总等待截止（含排队），原输入保留，未新增业务方案。'
                              if exc.reason=='WALL_BUDGET' else '任务已停止，原输入保留，尚未保存新方案。')

@@ -7,6 +7,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import defer
 
 from app.api import ApiError, stamp
+from app.plan_modes import lineage, plan_metadata, route_metadata
 from app.models import InputSnapshot, PlanningJob, PlanningJobSummary, PlanningProgress, PlanVersion
 from app.plan_summaries import projection, checked_metrics, metrics, compact_algorithm
 from app.planning_budget import planning_wall_budget_seconds
@@ -125,8 +126,20 @@ def version_page(db, day, group_id, offset, limit, *, before_version=None):
         page = page.offset(offset)
     items = list(_summaries(db, page.limit(limit)))
     states = _snapshot_states(db, {item['snapshot_id'] for item in items}, context)
+    origins = lineage(db, day, group_id, {item['id'] for item in items}) if items else {}
+    ambiguous = {}
     for item in items:
         item.update(states[item['snapshot_id']])
+        item.update(route_metadata(item, origins[item['id']]))
+        if item['route_mode'] is None and item['road_source'] == 'UNVERIFIED':
+            ambiguous[item['id']] = item
+    # Only ambiguous legacy receipts need the full body. Bound the batch size
+    # so even a page of old plans does not load 100 full allocations at once.
+    if ambiguous:
+        query = (select(PlanVersion.id, PlanVersion.content_hash, PlanVersion.content)
+                 .where(PlanVersion.id.in_(ambiguous)).execution_options(yield_per=10))
+        for row in db.execute(query):
+            ambiguous[row.id].update(plan_metadata(db, row, origin=origins[row.id]))
     return {'items': items, 'total': total, 'head_version': latest or 0,
             'next_before_version': items[-1]['version'] if len(items) == limit else None}
 
@@ -134,7 +147,8 @@ def version_page(db, day, group_id, offset, limit, *, before_version=None):
 def _metadata(db, row, body, context=None):
     context = context or input_context(db, row.delivery_date, group_id=row.group_id)
     states = _snapshot_states(db, {row.snapshot_id}, context)
-    return {**_version_fields(row, metrics(body['result'])), **states[row.snapshot_id]}
+    return {**_version_fields(row, metrics(body['result'])), **states[row.snapshot_id],
+            **plan_metadata(db, row, body['result'])}
 
 
 def meta(db, row, context=None):
@@ -231,6 +245,8 @@ def _job_fields(job, plan_id):
         progress={**(progress if isinstance(progress,dict) else {}),'stage':job.status,
                   'message':job.error_message or ('已取消，未保存新方案' if job.status=='CANCELLED' else '计算未完成，未保存新方案')}
     return {'id': job.id, 'delivery_date': job.delivery_date, 'group_id':job.group_id, 'status': job.status, 'kind': job.kind,
+            'route_mode':payload.get('route_mode'), 'road_provider':payload.get('road_provider'),
+            'root_version':payload.get('root_version') or ((result.get('algorithm') or {}).get('root_version') if complete else None),
             'cancel_requested': job.cancel_requested, 'budget_seconds':compute_seconds,
             'wall_budget_seconds':planning_wall_budget_seconds(compute_seconds, wall_seconds),
             'server_now': stamp(epoch_now()), 'created_at': stamp(job.created_at), 'started_at': stamp(job.started_at),

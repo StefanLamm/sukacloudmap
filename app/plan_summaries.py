@@ -104,7 +104,7 @@ def _object(value):
 def compact_algorithm(algorithm):
     if not isinstance(algorithm, dict):
         return None
-    fields = ('mode', 'stop_reason', 'elapsed_seconds', 'final_validation', 'test_experiments_override',
+    fields = ('mode', 'route_mode', 'road_provider', 'root_version', 'stop_reason', 'elapsed_seconds', 'final_validation', 'test_experiments_override',
               'first_complete_total_wait_seconds', 'first_verified_total_wait_seconds',
               'first_history_match_total_wait_seconds', 'total_wait_elapsed_seconds')
     result = {k: algorithm[k] for k in fields if k in algorithm}
@@ -126,7 +126,7 @@ def _job_result(raw):
 
 def _budget(raw):
     request = _object(raw)
-    return encode({k: request.get(k) for k in ('budget_seconds', 'wall_budget_seconds')})
+    return encode({k: request.get(k) for k in ('budget_seconds', 'wall_budget_seconds', 'route_mode', 'road_provider', 'root_version')})
 
 
 def backfill_jobs_batch(db, after='', limit=50):

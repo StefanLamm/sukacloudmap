@@ -1,4 +1,5 @@
 import React, {useEffect, useId, useRef, useState} from 'react';
+import {MapSelection} from './map-selection';
 import L from 'leaflet';
 import coordtransform from 'coordtransform';
 import {MapPin, Search} from 'lucide-react';
@@ -16,11 +17,11 @@ import 'leaflet/dist/leaflet.css';
 import './location-map.css';
 
 export type {LocationValue} from './location-value';
-export type MapPoint={id:string;name:string;code?:string;longitude:unknown;latitude:unknown;crs:unknown;address?:unknown;markerLabel?:string;color?:string};
-export type MapLine={id:string;color:string;coordinates:number[][];crs:string;label:string};
+export type MapPoint={onPick?:()=>void;id:string;name:string;code?:string;longitude:unknown;latitude:unknown;crs:unknown;address?:unknown;markerLabel?:string;color?:string};
+export type MapLine={onPick?:()=>void;previous?:boolean;id:string;color:string;coordinates:number[][];crs:string;label:string};
 type Place=LocationValue&{name:string;address:string};
 type OpenMapConfig={provider?:'OPEN';tile_url:string;attribution:string;crs:string};
-export type LocationMapProps={points?:MapPoint[];lines?:MapLine[];value?:LocationValue;onChange?:(v:LocationValue)=>void;disabled?:boolean;label?:string};
+export type LocationMapProps={onBoxSelect?:(ids:string[])=>void;points?:MapPoint[];lines?:MapLine[];value?:LocationValue;onChange?:(v:LocationValue)=>void;disabled?:boolean;label?:string};
 export function LocationMap(props:LocationMapProps){
   const [config,setConfig]=useState<OpenMapConfig|AMapConfig|VendorConfig|null>(null);const [error,setError]=useState('');
   useEffect(()=>{let active=true;api<OpenMapConfig|AMapConfig|VendorConfig>('/maps/config').then(value=>{if(active)setConfig(value);}).catch(e=>{if(active)setError(e instanceof Error?e.message:'地图配置读取失败。');});return()=>{active=false;};},[]);
@@ -46,7 +47,7 @@ function wgsPoint(p:Pick<MapPoint,'longitude'|'latitude'|'crs'>):L.LatLngTuple|n
 }
 const pinIcon=()=>L.divIcon({className:'location-marker',html:'<span class="location-pin"></span>',iconSize:[30,38],iconAnchor:[15,36]});
 
-function OpenLocationMap({config,points=[],lines=[],value,onChange,disabled=false,label='位置地图'}:LocationMapProps&{config:OpenMapConfig}){
+function OpenLocationMap({config,onBoxSelect,points=[],lines=[],value,onChange,disabled=false,label='位置地图'}:LocationMapProps&{config:OpenMapConfig}){
   const container=useRef<HTMLDivElement>(null);const map=useRef<L.Map|null>(null);const layer=useRef<L.LayerGroup|null>(null);
   const onChangeRef=useRef(onChange);onChangeRef.current=disabled?undefined:onChange;
   const [error,setError]=useState('');const [tileError,setTileError]=useState(false);
@@ -75,10 +76,12 @@ function OpenLocationMap({config,points=[],lines=[],value,onChange,disabled=fals
       let icon=pinIcon();
       if(point.markerLabel||point.color){const label=document.createElement('span');label.style.background=point.color??'#d66a25';label.textContent=point.markerLabel??'·';icon=L.divIcon({className:'location-order-marker',html:label,iconSize:[26,26],iconAnchor:[13,13]});}
       const marker=L.marker(position,{icon,draggable:Boolean(onChange)&&!disabled,title:point.name,alt:point.name}).addTo(group);
-      if(onChange){marker.on('dragend',()=>choose(marker.getLatLng(),'OpenStreetMap拖拽校正'));}
+      if(point.onPick)marker.on('click',point.onPick);
+      else if(onChange){marker.on('dragend',()=>choose(marker.getLatLng(),'OpenStreetMap拖拽校正'));}
       else{const popup=document.createElement('div');const title=document.createElement('strong');title.textContent=(point.code?point.code+' · ':'')+point.name;popup.append(title);const address=document.createElement('p');address.textContent=String(point.address??'');popup.append(address);marker.bindPopup(popup);}
     }
-    for(const line of lines){const path=line.coordinates.map(p=>wgsPoint({longitude:p[0],latitude:p[1],crs:line.crs})).filter((p):p is L.LatLngTuple=>p!==null);if(path.length<2)continue;positions.push(...path);const name=document.createElement('span');name.textContent=line.label;L.polyline(path,{color:line.color,weight:4,opacity:.8}).bindTooltip(name).addTo(group);}
+    for(const line of lines){const path=line.coordinates.map(p=>wgsPoint({longitude:p[0],latitude:p[1],crs:line.crs})).filter((p):p is L.LatLngTuple=>p!==null);if(path.length<2)continue;positions.push(...path);const name=document.createElement('span');name.textContent=line.label;const overlay=L.polyline(path,{color:line.color,weight:line.previous?7:4,opacity:line.previous?.6:.9,dashArray:line.previous?'7 5':undefined}).bindTooltip(name).addTo(group);
+      if(line.onPick)overlay.on('click',line.onPick);}
     const focus=positions.map(p=>p.join(',')).join('|');
     if(focus!==lastFocus.current&&positions.length){lastFocus.current=focus;if(positions.length===1)instance.setView(positions[0],Math.max(instance.getZoom(),14),{animate:false});else instance.fitBounds(positions,{padding:[32,32],maxZoom:15,animate:false});}
   },[points,lines,value,config,disabled,onChange]);
@@ -86,7 +89,13 @@ function OpenLocationMap({config,points=[],lines=[],value,onChange,disabled=fals
   const associated=points.filter(p=>wgsPoint(p)!==null).length;
   return <section className="location-widget" aria-label={label}>
     {onChange&&<><label htmlFor={searchId}>文字搜索位置</label><div className="location-search"><input id={searchId} value={query} disabled={disabled||searching} maxLength={200} placeholder="输入城市、街道或地点" onChange={e=>{setQuery(e.target.value);setResults(null);}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();void search();}}}/><button type="button" className="button secondary" disabled={disabled||searching||query.trim().length<2} onClick={()=>void search()}>{searching?<Spinner/>:<Search size={15}/>} 搜索位置</button></div><p className="map-privacy">点击搜索时，将输入的地点文字发送至 Photon 开放地图搜索。</p>{results&&<div className="place-results" aria-live="polite">{results.length?results.map((place,i)=><button type="button" key={i} disabled={disabled} onClick={()=>{onChangeRef.current?.(locationFields(place));setResults(null);setQuery(place.name);}}><MapPin size={15}/><span><b>{place.name}</b><small>{place.address}</small></span><span>选用</span></button>):<p>未找到匹配地点，可补充城市名称，或直接在地图上选点。</p>}</div>}</>}
-    <ErrorMessage text={error}/><MapViewport label={label} ready={ready} onZoomIn={()=>{map.current?.zoomIn();}} onZoomOut={()=>{map.current?.zoomOut();}} onResize={()=>{map.current?.invalidateSize({pan:false});}}><div className="location-map-canvas" role="region" aria-label={label+'画布'} ref={container}/></MapViewport>
+    <ErrorMessage text={error}/><MapViewport label={label} ready={ready} onZoomIn={()=>{map.current?.zoomIn();}} onZoomOut={()=>{map.current?.zoomOut();}} onResize={()=>{map.current?.invalidateSize({pan:false});}}><div className="location-map-canvas" role="region" aria-label={label+'画布'} ref={container}/>
+      {onBoxSelect&&ready&&<MapSelection onSelect={onBoxSelect} canvas={container} project={()=>points.flatMap(p=>{
+        const position=wgsPoint(p);
+        if(!p.onPick||!position||!map.current)return [];
+        const {x,y}=map.current.latLngToContainerPoint(position);
+        return [{id:p.id,x,y}];
+      })}/>}</MapViewport>
     {!config&&!error&&<div className="map-loading"><Spinner/> 正在加载地图</div>}
     {tileError&&<p className="map-service-error" role="status">地图底图加载失败，请检查网络后重新打开；已有坐标仍会保留。</p>}
     <div className="map-caption">{onChange?<><span>拖动地图、点击选点或拖拽标记；调整后请核对文字地址。</span><button type="button" className="text-button" disabled={disabled||!config} onClick={()=>{if(map.current)choose(map.current.getCenter(),'OpenStreetMap地图中心选点');}}>使用地图中心</button></>:<span>已显示 {associated} 个位置{points.length>associated?`，${points.length-associated} 条资料尚未关联坐标`:''}。点击标记查看详情。</span>}</div>

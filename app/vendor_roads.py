@@ -21,6 +21,30 @@ TRUCK = {
 }
 
 
+def first_route(candidates, *containers):
+    """Call only after the provider has explicitly reported success.
+
+    Missing or contradictory responses must stop the job. An explicit
+    empty list is a valid answer about this one directed road segment.
+    """
+    if not isinstance(candidates, list):
+        raise ValueError()
+    for row in containers:
+        for field in ('count', 'route_count', 'path_count', 'total'):
+            if field not in row:
+                continue
+            count = row[field]
+            if isinstance(count, str) and count.isascii() and count.isdecimal():
+                count = int(count)
+            if type(count) is not int or count < 0 or bool(count) != bool(candidates):
+                raise ValueError()
+    if not candidates:
+        raise RoadError('ROAD_NO_PATH', '当前路段没有可通行的路线，请调整站序或更换车辆。')
+    if not isinstance(candidates[0], dict):
+        raise ValueError()
+    return candidates[0]
+
+
 def _location(point):
     p = provider_point(point)
     return f"{p['latitude']:.6f},{p['longitude']:.6f}"
@@ -112,18 +136,22 @@ def _read(response, provider, truck):
     if str(payload['status']) != '0':
         raise RoadError('ROAD_API_ERROR', '当前地图的算路权限、额度或车辆参数未通过校验。')
     result = payload['result']
-    route = result['routes'][0]
+    route = first_route(result['routes'], payload, result)
+    meters = _units(route['distance'])
+    seconds = _units(route['duration'], 60 if provider == 'TENCENT' else 1)
+    points = _geometry(provider, route)
     if truck:
-        # Missing/ambiguous restrictions must never become an unrestricted route.
-        flag = (result.get('restriction', {}).get('type') if provider == 'BAIDU'
-                else route.get('restriction', {}).get('status'))
+        # Malformed restriction evidence is distinct from reported restrictions.
+        flag = (result['restriction']['type'] if provider == 'BAIDU'
+                else route['restriction']['status'])
+        if type(flag) not in (int, str) or not str(flag).isdigit():
+            raise ValueError()
         # With the plate included, Tencent 3 reports avoidance, 4 means
         # unavoidable restrictions. Legacy 0 is at most a draft reference.
         allowed = {'0'} if provider == 'BAIDU' else {'0', '3'}
         if str(flag) not in allowed or route.get('restriction_tips'):
             raise RoadError('RESTRICTION_UNKNOWN', '货车限行未明确排除，请核对车牌、车辆参数及地图服务权限。')
-    seconds = _units(route['duration'], 60 if provider == 'TENCENT' else 1)
-    return _units(route['distance']), seconds, _geometry(provider, route)
+    return meters, seconds, points
 
 
 def measure(road, origin, destination, vehicle=None):
@@ -151,7 +179,9 @@ def measure(road, origin, destination, vehicle=None):
                 continue
             return _read(response, provider, vehicle is not None)
     except RoadError as exc:
-        if exc.code not in {'CANCELLED', 'WALL_BUDGET', 'LIVE_CALLS_DISABLED', 'ROAD_CALL_BUDGET'}:
+        if exc.code == 'ROAD_NO_PATH':
+            road.no_path_count += 1
+        elif exc.code not in {'CANCELLED', 'WALL_BUDGET', 'LIVE_CALLS_DISABLED', 'ROAD_CALL_BUDGET'}:
             road.failures += 1
         raise
     except (TypeError, KeyError, IndexError, ValueError, AttributeError, OverflowError, InvalidOperation):

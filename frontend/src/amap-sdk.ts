@@ -2,7 +2,7 @@ export type AMapConfig={provider:'AMAP';crs:'GCJ02';attribution:string;js_ready:
 export type LngLat={getLng():number;getLat():number};
 type MapEvent={lnglat?:LngLat};
 export type Overlay={on(event:string,handler:(event:MapEvent)=>void):void};
-export type MapInstance={on(event:string,handler:(event:MapEvent)=>void):void;add(overlays:Overlay[]):void;remove(overlays:Overlay[]):void;destroy():void;getCenter():LngLat;zoomIn():void;zoomOut():void;resize?():void;setZoomAndCenter(zoom:number,center:number[]):void;setFitView(overlays?:Overlay[],immediately?:boolean,padding?:number[],maxZoom?:number):void};
+export type MapInstance={lngLatToContainer?:(point:number[])=>{getX():number;getY():number};on(event:string,handler:(event:MapEvent)=>void):void;add(overlays:Overlay[]):void;remove(overlays:Overlay[]):void;destroy():void;getCenter():LngLat;zoomIn():void;zoomOut():void;resize?():void;setZoomAndCenter(zoom:number,center:number[]):void;setFitView(overlays?:Overlay[],immediately?:boolean,padding?:number[],maxZoom?:number):void};
 export type AMapSDK={Map:new(container:HTMLElement,options:Record<string,unknown>)=>MapInstance;
   Marker:new(options:Record<string,unknown>)=>Overlay&{getPosition():LngLat};
   Polyline:new(options:Record<string,unknown>)=>Overlay;

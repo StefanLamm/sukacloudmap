@@ -10,6 +10,8 @@ from app.api import ApiError, Identity, authenticated, database, event
 from app.map_profiles import effective_settings
 from app.models import InputSnapshot, PlanningJob, PlanVersion, now
 from app.plan_export import export_xlsx
+from app.dispatch_service import DispatchLocks, validate_dispatch
+from app.plan_modes import mode_capabilities, plan_metadata, require_service, with_mode
 from app.plan_service import append_version
 from app.planning_execution import admit, expire_queued
 from app.plan_queries import detail, expect_head, job_detail, job_view, recent_jobs, progress_page, verified_body, version_page
@@ -57,6 +59,9 @@ class NewJob(Payload):
     seed: int=Field(default=0,ge=0,le=2147483647)
     note: str=Field(default='',max_length=240)
     optimize_routes: bool=False
+    optimize_remaining: bool=False
+    locks: DispatchLocks | None=None
+    route_mode: Literal['DRIVING','TRUCK'] | None=None
     refresh_roads: bool=False
     # Optional for existing clients. The server chooses the actual provider.
     road_provider: Literal['AMAP','BAIDU','TENCENT'] | None=None
@@ -104,7 +109,7 @@ def get_plan(db,plan_id):
 @router.get('/capabilities')
 def capabilities(request:Request,identity:Identity=Depends(authenticated),db:Session=Depends(database)):
     s=effective_settings(request.app.state.settings, db)
-    return {'truck_key_configured':bool(s.road_web_key),'live_calls_enabled':s.road_calls_enabled,
+    return {'route_modes':mode_capabilities(s),'truck_key_configured':bool(s.road_web_key),'live_calls_enabled':s.road_calls_enabled,
             'road_source':s.planning_road_source,'route_mode':s.planning_route_mode,'road_provider':s.road_provider,
             'max_calls':None,'total_call_policy':'PRODUCTION_UNLIMITED',
             'max_budget_seconds':MAX_PLANNING_BUDGET_SECONDS,
@@ -124,7 +129,7 @@ def create_job(payload:NewJob,request:Request,identity:Identity=Depends(authenti
     if snapshot is None: raise ApiError(404,'SNAPSHOT_NOT_FOUND','规划输入快照不存在。')
     if payload.group_id != snapshot.group_id:
         raise ApiError(422,'GROUP_MISMATCH','请选择快照所属的需求分组。')
-    body=verified_body(snapshot); expect_head(db,snapshot.delivery_date,payload.expected_head,snapshot.group_id)
+    body=verified_body(snapshot); latest=expect_head(db,snapshot.delivery_date,payload.expected_head,snapshot.group_id)
     if payload.kind=='OPTIMIZE' and not snapshot_input_is_current(
             db,snapshot,input_context(db,snapshot.delivery_date,group_id=snapshot.group_id),body=body):
         raise ApiError(409,'INPUT_CHANGED','输入已变化，请先重新冻结当日快照。')
@@ -132,9 +137,20 @@ def create_job(payload:NewJob,request:Request,identity:Identity=Depends(authenti
     if payload.kind == 'MANUAL' and not snapshot_delivery_modes_current(db, body):
         raise ApiError(409, 'INPUT_CHANGED', '门店配送方式已变化，请重新冻结输入后规划。')
     _validate_delivery_modes(body, payload.draft if payload.kind == 'MANUAL' else None)
-    if payload.parent_id:
-        parent=get_plan(db,payload.parent_id)
-        if parent.snapshot_id!=snapshot.id: raise ApiError(422,'SNAPSHOT_MISMATCH','调整必须使用原方案冻结输入；更新输入请重新规划。')
+    manual = payload.kind == 'MANUAL'
+    if manual and payload.route_mode is not None:
+        raise ApiError(422, 'ROUTE_MODE_INHERITED', '人工调整沿用来源总规划的路径方式，请勿覆盖。')
+    if payload.optimize_remaining or payload.locks is not None:
+        if not manual or not payload.parent_id:
+            raise ApiError(422, 'PLAN_PARENT_REQUIRED', '带锁调整和优化剩余任务需要指定来源方案。')
+        validate_dispatch(body, payload.draft.model_dump(), payload.locks.model_dump() if payload.locks else {})
+    parent = get_plan(db, payload.parent_id) if payload.parent_id else None
+    # Older clients may omit parent_id. Never let that reset an existing plan's mode.
+    if manual and parent is None and latest is not None:
+        parent = latest
+    if parent and (parent.snapshot_id != snapshot.id or parent.delivery_date != snapshot.delivery_date
+                   or parent.group_id != snapshot.group_id):
+        raise ApiError(422,'SNAPSHOT_MISMATCH','调整必须使用原方案冻结输入；更新输入请重新规划。')
     # The request already holds the same writer lock as claim().
     expire_queued(db)
     active=db.scalar(select(func.count()).select_from(PlanningJob).where(PlanningJob.status.in_(['QUEUED','RUNNING'])))
@@ -142,8 +158,26 @@ def create_job(payload:NewJob,request:Request,identity:Identity=Depends(authenti
     if db.scalar(select(PlanningJob.id).where(PlanningJob.delivery_date==snapshot.delivery_date,PlanningJob.group_id==snapshot.group_id,PlanningJob.status.in_(['QUEUED','RUNNING']))):
         raise ApiError(409,'DAY_PLANNING_BUSY','此需求分组已有规划任务，请等待或取消后再开始。')
     s=effective_settings(request.app.state.settings, db)
+    strict = payload.route_mode is not None
+    root_version = None
+    if manual and parent:
+        saved = verified_body(parent)
+        if (saved.get('snapshot_id') != snapshot.id or saved.get('input_hash') != snapshot.content_hash
+                or saved.get('input') != body or body.get('delivery_date') != snapshot.delivery_date
+                or body.get('group_id') != snapshot.group_id):
+            raise ApiError(422, 'SNAPSHOT_MISMATCH', '来源方案与冻结输入不一致，请重新规划。')
+        result = saved['result']
+        origin = plan_metadata(db, parent, result)
+        s = with_mode(s, origin['route_mode'])
+        root_version = origin['root_version']
+        strict = (payload.locks is not None or payload.optimize_remaining
+                  or result.get('algorithm', {}).get('strict_mode', True))
+    elif payload.route_mode is not None:
+        s = with_mode(s, payload.route_mode)
     if payload.road_provider is not None and payload.road_provider != s.road_provider:
         raise ApiError(409, 'ROAD_POLICY_CHANGED', '地图服务已切换，请刷新页面后重新提交。')
+    if strict:
+        require_service(s)
     if payload.refresh_roads and (s.planning_route_mode!='DRIVING' or s.planning_road_source!='LIVE'):
         raise ApiError(422,'ROAD_REFRESH_UNSUPPORTED','当前道路模式不支持强制刷新，请取消刷新选项后按当前道路配置核算。')
     if payload.refresh_roads and not s.road_calls_enabled:
@@ -151,7 +185,10 @@ def create_job(payload:NewJob,request:Request,identity:Identity=Depends(authenti
     if s.road_calls_enabled and not s.road_web_key:
         raise ApiError(422,'LIVE_KEY_MISSING','当前地图的 Web 服务 Key 尚未配置，请联系管理员。')
     accepted = payload.model_dump()
-    accepted['road_provider'] = s.road_provider
+    accepted.update(route_mode=s.planning_route_mode, road_provider=s.road_provider,
+                    strict_mode=strict, root_version=root_version)
+    if manual and parent:
+        accepted['parent_id'] = parent.id
     accepted['wall_budget_seconds'] = planning_wall_budget_seconds(payload.budget_seconds, payload.wall_budget_seconds)
     job=PlanningJob(delivery_date=snapshot.delivery_date,group_id=snapshot.group_id,snapshot_id=snapshot.id,kind=payload.kind,
                     request=encode(accepted),created_by=identity.account.id,created_by_name=identity.account.display_name)

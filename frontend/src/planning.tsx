@@ -13,7 +13,7 @@ import {editorLeaveDecision} from './unsaved';
 
 type DemandGroup={id:string;name:string;delivery_date:string;revision:number;task_count:number;total_pieces:number;snapshot_count:number;plan_count:number};
 const empty:Catalog={warehouses:[],stores:[],vehicles:[],quotes:[],master_revision:0};
-export function PlanningPage({notify,initialDay}:{notify:(message:string)=>void;initialDay?:string}){
+export function PlanningPage({notify,initialDay,accountId}:{accountId?:string;notify:(message:string)=>void;initialDay?:string}){
   const [groups,setGroups]=useState<DemandGroup[]>([]);const [groupId,setGroupId]=useState('');const [creating,setCreating]=useState(false);const [deleting,setDeleting]=useState(false);const [groupName,setGroupName]=useState('');const [groupBusy,setGroupBusy]=useState(false);const [groupError,setGroupError]=useState('');
   const group=groups.find(g=>g.id===groupId);
   const [day,setDay]=useState(()=>initialDay??dateToday());const [demand,setDemand]=useState<DayData|null>(null);const [section,setSection]=useState<'demand'|'resources'|'checks'|'plans'>('demand');const [data,setData]=useState<Catalog>(empty);const [loading,setLoading]=useState(true);const [error,setError]=useState('');
@@ -60,7 +60,7 @@ export function PlanningPage({notify,initialDay}:{notify:(message:string)=>void;
     {groupId&&<React.Fragment key={day+groupId}>
     {section!=='demand'&&demand?.latest_snapshot?.input_changed&&<div className="planning-input-alert"><span>输入已变更：{demand.latest_snapshot.changed_reasons.join('；')}</span><button className="text-button" onClick={()=>setSection('demand')}>查看并重新冻结</button></div>}
     {section==='demand'&&<DemandPanel key={day+groupId} groupId={groupId} catalog={data} day={day} data={demand} loading={loading} onReload={()=>void load()} notify={notify}/>}
-    <div hidden={section!=='plans'}><PlanPanel key={day+groupId} groupId={groupId} day={day} demand={demand} notify={notify}/></div>
+    <div hidden={section!=='plans'}><PlanPanel accountId={accountId} key={day+groupId} groupId={groupId} day={day} demand={demand} notify={notify}/></div>
     {(section==='resources'||section==='checks')&&<>
     <div className="stat-row account-stats"><div className="stat-item"><span>出货仓库</span><strong>{warehouses.length}<small> 个</small></strong></div><div className="stat-item"><span>当日可用车辆</span><strong>{vehicles.filter(v=>v.day_available).length}<small> 辆</small></strong></div><div className="stat-item"><span>关联门店</span><strong>{stores.length}<small> 家</small></strong></div></div>
     {section==='resources'&&<div className="planning-resource-grid">

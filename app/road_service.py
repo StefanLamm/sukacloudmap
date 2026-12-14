@@ -18,7 +18,7 @@ import threading
 import httpx
 
 from app.config import ROOT
-from app.vendor_roads import DRIVING, TRUCK, measure
+from app.vendor_roads import DRIVING, TRUCK, first_route, measure
 from app.amap_limits import AMapRateLimiter, QPS_CODES, RateLimitWaitError, log_throttle
 from app.coordinates import provider_point
 from app.planning_content import content_hash
@@ -154,6 +154,33 @@ def _timed_io(method):
     return measured
 
 
+def _amap_metrics(distance, duration):
+    if isinstance(distance, bool) or isinstance(duration, bool):
+        raise ValueError()
+    meters, seconds = float(distance), float(duration)
+    if not 0 <= meters <= 10**9 or not 0 <= seconds <= 10**9:
+        raise ValueError()
+    return meters, seconds
+
+
+def _amap_geometry(steps, *, driving):
+    if not isinstance(steps, list):
+        raise ValueError()
+    polyline = []
+    for step in steps:
+        for point in step['polyline'].split(';'):
+            if not point:
+                continue
+            lng, lat = map(float, point.split(','))
+            if not math.isfinite(lng + lat) or abs(lng) > 180 or abs(lat) > 90:
+                raise ValueError()
+            if not driving or not polyline or polyline[-1] != [lng, lat]:
+                polyline.append([lng, lat])
+    if driving and len(polyline) < 2:
+        raise ValueError()
+    return polyline
+
+
 class TruckRoad:
     @property
     def provider(self):
@@ -176,7 +203,7 @@ class TruckRoad:
         self.timer = timer or time.monotonic
         self.network_stop_reason = None
         self.io_seconds = 0.
-        self.calls = self.hits = self.failures = 0
+        self.calls = self.hits = self.failures = self.no_path_count = 0
         self._flight_lock = threading.Lock()
         self._flights = {}
         self.coalesced_requests = 0
@@ -295,6 +322,7 @@ class TruckRoad:
 
     def stats(self):
         return {'source': 'LIVE', 'calls': self.calls, 'cache_hits': self.hits, 'failures': self.failures,
+                'no_path_count': self.no_path_count,
                 'call_limit': self.call_limit,
                 'dispatch_peak_one_second': self._dispatch_peak,
                 'coalesced_requests': self.coalesced_requests,
@@ -383,20 +411,18 @@ class TruckRoad:
                     self.pace('truck', retry=attempt)
                     if attempt == 0: continue
                     raise RoadError('ROAD_QPS_LIMIT', '高德货车服务请求暂时较多，请稍后重试')
-                if code not in {'0', '10000'}:
+                if code not in {'0', '10000'} or str(payload.get('infocode', code)) not in {'0', '10000'}:
                     raise RoadError('ROAD_API_ERROR', '货车服务权限、额度或参数未通过校验')
-                path = payload['data']['route']['paths'][0]
-                restriction = str(path.get('restriction', '0'))
-                if restriction not in ['-1','1']: raise RoadError('RESTRICTION_UNKNOWN', '货车道路限行未知或未规避，不能作为可行专车')
-                meters, seconds = float(path['distance']), float(path['duration'])
-                if not math.isfinite(meters) or not math.isfinite(seconds): raise ValueError()
-                polyline = []
-                for step in path.get('steps', []):
-                    for point in str(step.get('polyline','')).split(';'):
-                        if not point: continue
-                        lng, lat = map(float, point.split(','))
-                        if not math.isfinite(lng + lat) or abs(lng)>180 or abs(lat)>90: raise ValueError()
-                        polyline.append([lng,lat])
+                data = payload['data']
+                route = data['route']
+                path = first_route(route['paths'], payload, data, route)
+                meters, seconds = _amap_metrics(path['distance'], path['duration'])
+                polyline = _amap_geometry(path.get('steps', []), driving=False)
+                restriction = str(path['restriction'])
+                if not restriction.lstrip('-').isdigit():
+                    raise ValueError()
+                if restriction not in ['-1','1']:
+                    raise RoadError('RESTRICTION_UNKNOWN', '货车道路限行未知或未规避，不能作为可行专车')
                 item = evidence(request, math.ceil(meters), math.ceil(seconds), 'LIVE', False, polyline, restriction,
                                 time_status='TIME_UNVERIFIED', received_at=int(time.time()),
                                 notice='该接口未证明指定发车时刻及车牌颜色约束，结果仅供草稿复核')
@@ -409,10 +435,15 @@ class TruckRoad:
                 if attempt == 0:
                     self.pace('truck', retry=attempt); continue
                 self.failures += 1; raise RoadError('ROAD_TIMEOUT', '货车服务超时或网络异常')
-            except (ValueError, KeyError, IndexError, TypeError):
+            except httpx.HTTPError:
+                self.failures += 1
+                raise RoadError('ROAD_HTTP_ERROR', '高德道路服务网络传输失败，请稍后重试。') from None
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError):
                 self.failures += 1; raise RoadError('ROAD_RESPONSE', '货车道路返回内容不完整或格式错误')
             except RoadError as exc:
-                if exc.code not in {'CANCELLED', 'WALL_BUDGET', 'LIVE_CALLS_DISABLED'}:
+                if exc.code == 'ROAD_NO_PATH':
+                    self.no_path_count += 1
+                elif exc.code not in {'CANCELLED', 'WALL_BUDGET', 'LIVE_CALLS_DISABLED'}:
                     self.failures += 1
                 raise
         raise RoadError('ROAD_UNAVAILABLE', '货车道路不可用')
@@ -785,27 +816,25 @@ class DrivingRoad(TruckRoad):
                     raise RoadError('ROAD_QPS_LIMIT', '高德驾车服务请求暂时较多，请稍后重试')
                 if str(payload.get('status')) != '1' or str(payload.get('infocode')) != '10000':
                     raise RoadError('ROAD_API_ERROR', '驾车服务权限、额度或参数未通过校验')
-                path = payload['route']['paths'][0]
-                meters, seconds = float(path['distance']), float(path['cost']['duration'])
-                if not math.isfinite(meters) or not math.isfinite(seconds) or min(meters, seconds) < 0: raise ValueError()
-                polyline = []
-                for step in path['steps']:
-                    for point in str(step.get('polyline','')).split(';'):
-                        if not point: continue
-                        lng, lat = map(float, point.split(','))
-                        if not math.isfinite(lng+lat) or abs(lng)>180 or abs(lat)>90: raise ValueError()
-                        if not polyline or polyline[-1] != [lng,lat]: polyline.append([lng,lat])
-                if len(polyline) < 2: raise ValueError()
+                route = payload['route']
+                path = first_route(route['paths'], payload, route)
+                meters, seconds = _amap_metrics(path['distance'], path['cost']['duration'])
+                polyline = _amap_geometry(path['steps'], driving=True)
                 return save_measurement(meters, seconds, polyline)
             except (httpx.TimeoutException, httpx.NetworkError):
                 self.check_network_control()
                 if attempt == 0:
                     self.pace('driving', retry=attempt); continue
                 self.failures += 1; raise RoadError('ROAD_TIMEOUT', '高德驾车服务超时或网络异常')
-            except (ValueError, KeyError, IndexError, TypeError):
+            except httpx.HTTPError:
+                self.failures += 1
+                raise RoadError('ROAD_HTTP_ERROR', '高德道路服务网络传输失败，请稍后重试。') from None
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError):
                 self.failures += 1; raise RoadError('ROAD_RESPONSE', '驾车道路返回内容不完整或格式错误')
             except RoadError as exc:
-                if exc.code not in {'CANCELLED', 'WALL_BUDGET', 'LIVE_CALLS_DISABLED'}:
+                if exc.code == 'ROAD_NO_PATH':
+                    self.no_path_count += 1
+                elif exc.code not in {'CANCELLED', 'WALL_BUDGET', 'LIVE_CALLS_DISABLED'}:
                     self.failures += 1
                 raise
         raise RoadError('ROAD_UNAVAILABLE', '驾车道路不可用')

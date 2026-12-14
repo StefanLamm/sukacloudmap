@@ -1,0 +1,156 @@
+.dw {
+  --dw-ink: #513523;
+  --dw-muted: #83634e;
+  --dw-edge: #ecdbcd;
+  --dw-soft: #fff7ef;
+  --dw-accent: #9a4311;
+  container-type: inline-size;
+  min-width: 0;
+  margin: 14px 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--dw-ink);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.dw .dw-flex,.dw .dw-inline,.dw .dw-head,.dw .dw-store-info,.dw .dw-locks,.dw .dw-order,.dw .dw-stop-actions,
+.dw .dw-car-title,.dw .dw-stop-name,.dw .dw-insert,.dw .dw-batch-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 9px;
+}
+.dw .dw-flex,.dw .dw-head,.dw .dw-car-title {justify-content: space-between;}
+.dw .dw-muted,.dw small,.dw .dw-store-info,.dw .dw-times {color: var(--dw-muted);font-size: 11px;font-weight: 400;}
+.dw .dw-warn {color: #b03620;font-weight: 550;}
+.dw .dw-top {margin-bottom: 11px;}
+.dw .dw-tabs {display: flex;background: #f6ece2;border-radius: 9px;padding: 3px;gap: 3px;}
+.dw .dw-tabs button,.dw .dw-locks button,.dw .dw-btn,.dw .dw-link,.dw .dw-car-title {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  color: var(--dw-muted);
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+.dw .dw-btn,.dw .dw-tabs button,.dw .dw-locks button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  min-height: 30px;
+}
+.dw .dw-tabs button {padding: 7px 16px;font-size: 13px;font-weight: 550;gap: 6px;}
+.dw .dw-tabs [aria-pressed=true] {background: white;color: var(--dw-accent);box-shadow: 0 1px 4px #6535131a;}
+.dw .dw-link,.dw .dw-btn {color: var(--dw-accent);font-weight: 550;}
+.dw .dw-link.dw-warn {color: #b03620;}
+.dw .dw-btn {background: white;border: 1px solid #e9c7ad;}
+.dw .dw-btn[aria-pressed=true],.dw .dw-locks [aria-pressed=true] {color: #873901;background: #ffe2c6;}
+.dw .dw-link:hover:not(:disabled),.dw .dw-car-title:hover b {text-decoration: underline;}
+.dw .dw-btn:hover:not(:disabled),.dw .dw-locks button:hover:not(:disabled) {background: #ffead7;}
+.dw button:disabled,.dw select:disabled,.dw input:disabled {opacity: .52;cursor: not-allowed;}
+.dw button:focus-visible,.dw summary:focus-visible {outline: 2px solid #bd641e;outline-offset: 2px;}
+.dw .button.secondary {padding: 6px 10px;min-height: 30px;font-size: 12px;}
+.dw .dw-grid {display: grid;grid-template-columns: minmax(0,1.2fr) minmax(0,1fr);gap: 14px;align-items: start;}
+.dw .dw-grid-line {grid-template-columns: minmax(158px,.54fr) minmax(0,1fr) minmax(0,1.12fr);}
+.dw .dw-grid-line .dw-fleet {order: -1;}
+.dw .dw-panel {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--dw-edge);
+  border-radius: 10px;
+  background: white;
+}
+.dw .dw-head {margin-bottom: 10px;}
+.dw .dw-head h3 {margin: 0;color: var(--dw-ink);font-size: 14px;}
+.dw .dw-head h3 small {margin-left: 4px;}
+.dw .dw-empty {text-align: center;padding: 24px 10px;color: var(--dw-muted);}
+.dw .dw-panel label {margin: 0;font-size: inherit;color: var(--dw-ink);font-weight: 400;}
+.dw .dw-panel select,.dw .dw-panel input {
+  font-size: 12px;
+  padding: 6px 7px;
+  border: 1px solid var(--dw-edge);
+  border-radius: 6px;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  min-height: 32px;
+  text-overflow: ellipsis;
+}
+.dw .dw-panel input[type=checkbox] {width: 15px;height: 15px;min-height: 0;flex: none;accent-color: #b05214;}
+.dw .dw-find {position: relative;flex: 1 1 120px;}
+.dw .dw-find svg {position: absolute;left: 9px;top: 50%;transform: translateY(-50%);color: var(--dw-muted);}
+.dw .dw-find input {padding-left: 29px;}
+.dw .dw-filters {padding-bottom: 7px;}
+.dw .dw-selectors {display: grid;grid-template-columns: repeat(auto-fit,minmax(min(94px,100%),1fr));gap: 6px;margin: 7px 0;}
+.dw .dw-selectors select,.dw .dw-selectors input {width: 100%;}
+.dw .dw-filters summary {display: flex;gap: 4px;align-items: center;cursor: pointer;list-style: none;color: var(--dw-muted);width: fit-content;}
+.dw .dw-filters summary::-webkit-details-marker {display: none;}
+.dw .dw-filters details[open] summary svg {transform: rotate(180deg);}
+.dw .dw-bulk,.dw .dw-project {
+  background: var(--dw-soft);
+  border-radius: 7px;
+  padding: 8px 10px;
+  margin-top: 6px;
+  color: var(--dw-accent);
+}
+.dw .dw-bulk {margin: 0 0 8px;}
+.dw .dw-bulk .dw-inline {align-items: flex-start;margin-top: 6px;}
+.dw .dw-batch-item {font-size: 11px;flex: 1 1 auto;}
+.dw .dw-batch-item .dw-warn {flex-basis: 100%;}
+.dw .dw-list {max-height: min(640px,75vh);overflow-y: auto;scroll-padding: 8px;}
+.dw .dw-fleet .dw-list {max-height: min(780px,85vh);margin-top: 8px;}
+.dw .dw-car,.dw .dw-store,.dw .dw-stop {padding: 11px 6px;border-top: 1px solid #f2e5db;margin: 0;}
+.dw .dw-car {border: 1px solid var(--dw-edge);border-radius: 8px;padding: 10px;}
+.dw .dw-car+.dw-car {margin-top: 8px;}
+.dw .dw-car.current {background: #fffaf5;border-color: #dc9968;}
+.dw .dw-car-title {width: 100%;text-align: left;gap: 5px;}
+.dw .dw-car-title b {font-size: 14px;color: var(--dw-accent);}
+.dw .dw-capacity,.dw .dw-mini-load {margin-top: 6px;}
+.dw .dw-track {display: flex;height: 5px;background: #f4eae2;border-radius: 4px;overflow: hidden;margin: 7px 0;}
+.dw .dw-track span {background: #ce743b;}
+.dw .dw-track i {background: #e7b48e;}
+.dw .dw-track i.over {background: #c9402c;}
+.dw .dw-store.selected {background: var(--dw-soft);}
+.dw .dw-store-label {cursor: pointer;flex-wrap: nowrap;gap: 7px;}
+.dw .dw-store-label span {flex: 1;min-width: 0;}
+.dw .dw-store-label strong {white-space: nowrap;color: var(--dw-accent);}
+.dw .dw-store-label b,.dw .dw-stop-name b {font-size: 13px;}
+.dw .dw-store-info {margin: 4px 0 6px;gap: 3px 7px;}
+.dw .dw-store-info span:empty {display: none;}
+.dw .dw-store-info b {color: var(--dw-accent);}
+.dw .dw-stop-actions {gap: 6px;}
+.dw .dw-stop-actions select,.dw .dw-insert select {flex: 1 1 100px;width: 0;}
+.dw .dw-order {gap: 4px;}
+.dw .dw-order .icon-button {width: 30px;height: 30px;border: 1px solid var(--dw-edge);border-radius: 6px;color: var(--dw-accent);}
+.dw .dw-locks {margin-top: 5px;gap: 2px;}
+.dw .dw-locks button {font-size: 11px;padding: 4px 5px;min-height: 24px;}
+.dw .dw-panel .dw-insert {margin: 12px 0;}
+.dw .dw-stop[draggable=true] .dw-stop-name {cursor: grab;}
+.dw .dw-stop.drop {background: var(--dw-soft);box-shadow: inset 0 2px #be5718;}
+.dw .dw-stop-name {gap: 5px;flex: 1 1 auto;flex-wrap: nowrap;}
+.dw .dw-stop-name svg {flex: none;color: #ba8a66;}
+.dw .dw-stop-name .dw-seq {flex: none;width: 49px;text-align: center;padding: 3px;min-height: 27px;}
+.dw .dw-times {margin: 6px 0;}
+.dw .dw-suggestion {border-top: 1px solid var(--dw-edge);padding: 13px 0;font-size: 13px;}
+.dw .dw-panel .list-pagination {padding: 11px 0 0;gap: 6px 12px;}
+.dw .list-pagination select,.dw .list-pagination input {width: auto;min-height: 28px;font-size: 11px;}
+.dw .list-pagination input {width: 62px;}
+@container (max-width: 885px) {
+  .dw .dw-grid-line {grid-template-columns: minmax(0,1fr) minmax(0,1fr);}
+  .dw .dw-grid-line .dw-fleet {grid-column: 1/-1;}
+  .dw .dw-grid-line .dw-car-search {max-width: 260px;}
+  .dw .dw-grid-line .dw-fleet .dw-list {display: flex;gap: 7px;overflow-x: auto;}
+  .dw .dw-grid-line .dw-car {flex: 0 0 167px;margin: 0;}
+}
+@container (max-width: 645px) {
+  .dw .dw-grid {grid-template-columns: minmax(0,1fr);}
+  .dw .dw-list {max-height: min(450px,60vh);}
+  .dw .dw-panel {padding: 9px;}
+  .dw .dw-tabs {width: 100%;}
+  .dw .dw-tabs button {flex: 1;padding: 8px;}
+  .dw .dw-stop-actions select {flex-basis: 92px;}
+}

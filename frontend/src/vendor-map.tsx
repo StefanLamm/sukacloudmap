@@ -2,6 +2,7 @@ import React,{useCallback,useEffect,useId,useMemo,useRef,useState} from 'react';
 import {MapPin,Search} from 'lucide-react';
 import {api} from './api';
 import {ErrorMessage,Spinner} from './ui';
+import {MapSelection} from './map-selection';
 import {MapViewport} from './map-viewport';
 import {locationFields} from './location-value';
 import type {LocationMapProps,LocationValue} from './location-map';
@@ -59,7 +60,7 @@ function VendorSearch({config,disabled,onChange}:Props){
   </>;
 }
 
-export function VendorLocationMap({config,points,lines,value,onChange,disabled=false,label='位置地图'}:Props){
+export function VendorLocationMap({config,onBoxSelect,points,lines,value,onChange,disabled=false,label='位置地图'}:Props){
   const canvas=useRef<HTMLDivElement>(null);
   const [map,setMap]=useState<VendorMap|null>(null);
   const [loaded,setLoaded]=useState(false);
@@ -119,6 +120,12 @@ export function VendorLocationMap({config,points,lines,value,onChange,disabled=f
     <ErrorMessage text={error}/>
     <MapViewport label={label} ready={Boolean(map)} onZoomIn={()=>map?.zoom(1)} onZoomOut={()=>map?.zoom(-1)} onResize={()=>map?.resize()}>
       <div ref={canvas} role="region" aria-label={label+'画布'} className="location-map-canvas"/>
+      {onBoxSelect&&map&&<MapSelection onSelect={onBoxSelect} canvas={canvas} project={()=>data.pins.flatMap(pin=>{
+        if(!pin.id)return [];
+        const pixel=map.project?.(pin.location);
+        if(!pixel)throw Error();
+        return [{id:pin.id,x:pixel.x,y:pixel.y}];
+      })}/>}
     </MapViewport>
     {!loaded&&!error&&<div className="map-loading"><Spinner/> 正在加载{name}</div>}
     {error&&<button className="text-button" type="button" onClick={()=>setReload(n=>n+1)}>重新加载地图</button>}
