@@ -54,7 +54,7 @@ class JobTrace:
     def finish(self, road, selected, stages, control):
         # Save the final binding first. Summary receipts are for offline metric
         # analysis only and cannot replace per-segment proof.
-        self.write('final', fee_hash=content_hash(selected['total_fee']),
+        self.write('final', road_provider=getattr(road, 'provider', 'AMAP'), fee_hash=content_hash(selected['total_fee']),
                    routes=[self.encode((r['vehicle_id'], r['task_ids'])) for r in selected['routes']],
                    stages=[[s['stage'], s.get('elapsed_seconds'), s.get('compute_seconds')] for s in stages])
         metrics = getattr(road, 'iter_batch_metrics', None)

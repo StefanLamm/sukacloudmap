@@ -48,6 +48,7 @@ it.each(tiers)('新分组选择 $label 后按 $budget_seconds 秒开始深度规
  const payload=mock.api.mock.calls.find(c=>c[0]==='/planning/jobs'&&c[1]==='POST')![2];
  expect(payload).toMatchObject({snapshot_id:'S',group_id:'G',expected_head:0,kind:'OPTIMIZE',budget_seconds,call_limit:null,seed:0});
  expect(payload).not.toHaveProperty('wall_budget_seconds');
+ expect(payload).not.toHaveProperty('road_provider');
  expect(payload).not.toHaveProperty('refresh_roads');
  expect(payload).not.toHaveProperty('draft');
  expect(within(screen.getByRole('status')).getByText(new RegExp(`优化计算上限 ${budget_seconds} 秒；总等待上限 ${wall+15} 秒`))).toBeTruthy();
@@ -311,4 +312,88 @@ it.each([
    expect(screen.getByText(/跨快照账面差额 · 减少 ¥30.00/)).toBeTruthy();
    expect(screen.getByText(/订单件数或出货仓变化、报价或区域附加费变化/)).toBeTruthy();
  }
+});
+
+it.each([
+ {road_provider:'TENCENT',provider:'腾讯',route_mode:'DRIVING',saved:'BAIDU',savedName:'百度',manual:false},
+ {road_provider:'BAIDU',provider:'百度',route_mode:'TRUCK',saved:'TENCENT',savedName:'腾讯',manual:true},
+ {road_provider:'BAIDU',provider:'百度',route_mode:'DRIVING',saved:undefined,savedName:'高德',manual:false},
+])('$provider 新任务使用当前服务，历史核价和轨迹保留 $savedName 来源',async({road_provider,provider,route_mode,saved,savedName,manual})=>{
+ const initial=mock.api.getMockImplementation()!;
+ const shown={...plan,result:{...result,road_source:'DRIVING',algorithm:{...result.algorithm,road_provider:saved,
+  final_validation:{mode:'FRESH_DRIVING_VALIDATED',fresh:true,selected_segments:1}}}};
+ mock.api.mockImplementation(async(path:string,method='GET',body?:unknown)=>{
+  if(path==='/planning/capabilities')return {...cap,road_provider,route_mode};
+  if(path.includes('/plans?'))return {items:[shown],total:1,head_version:1};
+  if(path==='/planning/plans/P')return shown;
+  if(path==='/planning/jobs'&&method==='POST')return {id:'J',kind:manual?'MANUAL':'OPTIMIZE',status:'COMPLETED'};
+  return initial(path,method,body);
+ });
+ render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
+ await screen.findByText('已按本轮'+savedName+'道路复核并重新报价');
+ expect(screen.getByText('搜索、核算和复核均使用本轮'+provider+'回执。道路等待计入总等待上限。')).toBeTruthy();
+ expect(screen.getByLabelText(provider+'算路调用上限').textContent).toBe('无限制');
+ fireEvent.click(screen.getByRole('button',{name:'地图与行驶轨迹'}));
+ expect(screen.getByText(new RegExp('按配送顺序展示'+savedName+'道路轨迹'))).toBeTruthy();
+ expect(screen.getByText(new RegExp('请使用'+provider+'算路重新规划或重算'))).toBeTruthy();
+ if(manual)fireEvent.click(screen.getByRole('button',{name:'人工调整'}));
+ fireEvent.click(screen.getByRole('button',{name:manual?'开始核算':'开始规划'}));
+ await waitFor(()=>expect(mock.api.mock.calls.find(c=>c[0]==='/planning/jobs'&&c[1]==='POST')?.[2])
+   .toMatchObject({kind:manual?'MANUAL':'OPTIMIZE',road_provider}));
+});
+
+it('缺少腾讯服务端密钥时明确提示管理员设置，避免提交算路任务',async()=>{
+ const initial=mock.api.getMockImplementation()!;
+ mock.api.mockImplementation(async(path:string,method='GET')=>path==='/planning/capabilities'?
+   {...cap,road_provider:'TENCENT',truck_key_configured:false}:initial(path,method));
+ render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
+ expect(await screen.findByText(/腾讯地图缺少服务端密钥/)).toBeTruthy();
+ expect(screen.getByRole('button',{name:'开始规划'}).hasAttribute('disabled')).toBe(true);
+ expect(screen.queryByText(/本轮高德回执/)).toBeNull();
+});
+
+it('另一页面切换接口后更新算路服务，迟到的旧能力响应不能覆盖新服务', async()=>{
+ let channel: BroadcastChannel | undefined;
+ vi.stubGlobal('BroadcastChannel',class {
+   constructor() { channel = this as unknown as BroadcastChannel; }
+   close() {}
+ });
+ const initial=mock.api.getMockImplementation()!;
+ let finish:((value:unknown)=>void)|undefined;
+ mock.api.mockImplementation(async(path:string,method='GET')=>{
+   if(path==='/planning/capabilities'){
+     if(!finish)return new Promise(resolve=>{finish=resolve;});
+     return {...cap,road_provider:'BAIDU'};
+   }
+   return initial(path,method);
+ });
+ const view=render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
+ try {
+   expect(screen.getByRole('button',{name:'开始规划'}).hasAttribute('disabled')).toBe(true);
+   await act(async()=>channel!.onmessage!(new MessageEvent('message',{data:'applied'})));
+   expect(await screen.findByLabelText('百度算路调用上限')).toBeTruthy();
+   await act(async()=>finish!({...cap,road_provider:'TENCENT'}));
+   expect(screen.queryByLabelText('腾讯算路调用上限')).toBeNull();
+   expect(screen.getByRole('button',{name:'开始规划'}).hasAttribute('disabled')).toBe(false);
+ } finally {
+   view.unmount();
+   vi.unstubAllGlobals();
+ }
+});
+
+it('未核验货车草稿切换厂商后仍显示历史算路来源',async()=>{
+ const initial=mock.api.getMockImplementation()!;
+ const route={vehicle_id:'V',plate:'测试',task_ids:['A'],meters:1000,pieces:10,fee:'70.00',road_verified:false,
+  stops:[],errors:[],segments:[{source:'LIVE',verified:false,meters:1000,seconds:100,polyline:[],crs:'GCJ02'}]};
+ const shown={...plan,road_source:'UNVERIFIED',result:{...result,road_source:'UNVERIFIED',common:[],routes:[route],
+  algorithm:{mode:'MANUAL',stop_reason:'',road_provider:'BAIDU'}}};
+ mock.api.mockImplementation(async(path:string,method='GET',body?:unknown)=>{
+  if(path==='/planning/capabilities')return {...cap,road_provider:'TENCENT',route_mode:'TRUCK'};
+  if(path.includes('/plans?'))return {items:[shown],total:1,head_version:1};
+  if(path==='/planning/plans/P')return shown;
+  return initial(path,method,body);
+ });
+ render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
+ expect(await screen.findByText(/道路来源 百度地图/)).toBeTruthy();
+ expect(screen.getByLabelText('腾讯算路调用上限')).toBeTruthy();
 });

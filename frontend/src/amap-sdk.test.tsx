@@ -61,3 +61,12 @@ it('连续超时有明确边界，失败后不会把半初始化SDK当作可用�
  const second=loadAMap(config);expect(document.head.querySelector('script')).not.toBeNull();
  complete();await expect(second).resolves.toBe(window.AMap);
 });
+it('同一页面切换浏览器 Key 时提醒刷新，不复用上一组高德 SDK',async()=>{
+ const {loadAMap}=await import('./amap-sdk');
+ const first=loadAMap(config);
+ const next={...config,js_key:'ANOTHER_PUBLIC_TEST'};
+ await expect(loadAMap(next)).rejects.toThrow('刷新页面');
+ complete();await first;
+ await expect(loadAMap(next)).rejects.toThrow('刷新页面');
+ expect(document.head.querySelectorAll('script')).toHaveLength(1);
+});

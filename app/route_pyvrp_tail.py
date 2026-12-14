@@ -6,7 +6,7 @@ from time import monotonic
 
 from app.coordinates import provider_point
 from app.planning_content import content_hash
-from app.road_service import DRIVING_ENDPOINT, DrivingRoad, FixtureRoad, TruckRoad, provider_coordinate_key
+from app.road_service import DrivingRoad, FixtureRoad, TruckRoad, provider_coordinate_key
 from app.route_columns import select_portfolio
 from app.route_verification import CollectedDrivingRoad, complete, recipe, replay
 from app.routing_engine import RoadError, StopSearch, assemble, common_fee, normalize
@@ -98,7 +98,7 @@ class _MeasuredRoad:
     def __init__(self, source, metrics, receipt_keys, fresh):
         self.metrics = metrics
         self.geometry = (CollectedDrivingRoad(_ReceiptGeometry(source, receipt_keys),
-                                               source.batch_started_at, allow_expired=True)
+                                               source.batch_started_at, allow_expired=True, provider=getattr(source, 'provider', 'AMAP'))
                          if fresh else source)
 
     def known_segment(self, origin, destination):
@@ -194,7 +194,7 @@ def _measure(road, data, fresh, control):
             destination = tasks[destination_id]
             if fresh:
                 try:
-                    expected = DrivingRoad.reference_request(origin, destination)
+                    expected = road.provider_request(origin, destination)
                     key = content_hash(expected)
                 except (ValueError, TypeError, KeyError):
                     continue
@@ -208,11 +208,11 @@ def _measure(road, data, fresh, control):
                         or row.get('time_status') != 'CURRENT_TRAFFIC_REFERENCE'):
                     continue
                 if request != expected:
-                    if (request.get('source') != 'DRIVING' or request.get('endpoint') != DRIVING_ENDPOINT
-                            or request.get('strategy') != 32):
+                    if (request.get('source') != 'DRIVING' or request.get('endpoint') != expected['endpoint']
+                            or request.get('strategy') != expected['strategy']):
                         continue
                     try:
-                        if DrivingRoad.reference_request(request['origin'], request['destination']) != expected:
+                        if road.provider_request(request['origin'], request['destination']) != expected:
                             continue
                     except (KeyError, TypeError, ValueError):
                         continue

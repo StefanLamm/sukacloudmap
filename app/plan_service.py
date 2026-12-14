@@ -11,6 +11,7 @@ from sqlalchemy.orm import defer
 
 from app.api import ApiError, event
 from app.database import start_write
+from app.map_profiles import effective_settings
 from app.planning_execution import check_contract, identity, packet, recover, POLICY
 from app.models import PlanningExecution, PlanningProgress, Account, InputSnapshot, PlanningJob, PlanVersion, now
 from app.planning_content import content_fields, content_hash, encode
@@ -61,6 +62,13 @@ def public_progress(value):
     return result
 
 
+def _same_driving_service(request, expected):
+    return (isinstance(request, dict) and request.get('source') == 'DRIVING'
+            and request.get('endpoint') == expected['endpoint']
+            and type(request.get('strategy')) is type(expected['strategy'])
+            and request.get('strategy') == expected['strategy'])
+
+
 def verify_deep_result(body,result,road,was_cancelled=False,*,control=None):
     """A second publication gate, separate from the search and road collector."""
     if control:
@@ -81,17 +89,21 @@ def verify_deep_result(body,result,road,was_cancelled=False,*,control=None):
     live=road.call_limit!=0 and road.settings.road_calls_enabled
     claims_fresh=validation.get('fresh') is True or validation.get('mode')=='FRESH_DRIVING_VALIDATED'
     if not live and claims_fresh:
-        raise ApiError(422,'DEEP_ROAD_RECEIPT','当前入口未开放实时算路，结果不能标记为本轮高德实时复核。')
+        raise ApiError(422,'DEEP_ROAD_RECEIPT','当前入口未开放实时算路，结果不能标记为本轮实时复核。')
     if (was_cancelled or not live) and not claims_fresh:
         for route in result['routes']:
             for segment in route['segments']:
                 if control:
                     control()
-                if not DrivingRoad.valid_reference(segment,allow_expired=True,allow_historical_status=True) or not 0<=int(time.time())-segment['received_at']<7*86400:
+                if not road.valid_reference(segment,allow_expired=True,allow_historical_status=True) or not 0<=int(time.time())-segment['received_at']<7*86400:
                     raise ApiError(422,'DEEP_ROAD_REFERENCE_EXPIRED','参考道路已过期或证据无效，未保存新方案。')
+                request = segment['request']
+                expected = road.provider_request(request['origin'], request['destination'])
+                if not _same_driving_service(request, expected):
+                    raise ApiError(422, 'DEEP_ROAD_RECEIPT', '参考道路与当前地图服务不一致，未保存新方案。')
         return
     if validation.get('mode')!='FRESH_DRIVING_VALIDATED' or validation.get('fresh') is not True:
-        raise ApiError(422,'DEEP_ROAD_VERIFICATION_REQUIRED','专车道路尚未完成本轮高德复核，未保存新方案。')
+        raise ApiError(422,'DEEP_ROAD_VERIFICATION_REQUIRED','专车道路尚未完成本轮道路复核，未保存新方案。')
     started,finished=validation.get('network_started_at'),validation.get('network_finished_at')
     if any(isinstance(n,bool) or not isinstance(n,(int,float)) or not math.isfinite(n) for n in (started,finished)) or not 0<started<=finished<=time.time()+1:
         raise ApiError(422,'DEEP_ROAD_RECEIPT','道路复核时间记录无效，未保存新方案。')
@@ -102,15 +114,18 @@ def verify_deep_result(body,result,road,was_cancelled=False,*,control=None):
             if control:
                 control()
             target=data['tasks'][task_id]
-            key=content_hash(DrivingRoad.reference_request(origin,target))
+            expected = road.provider_request(origin, target)
+            key = content_hash(expected)
             metadata=segment.get('actual_source_receipt')
             if not isinstance(metadata,dict):raise ApiError(422,'DEEP_ROAD_RECEIPT','缺少本轮道路真实回执，未保存新方案。')
             receipt={**metadata,'polyline':segment['polyline']}
             request=receipt.get('request',{})
-            try:canonical=content_hash(DrivingRoad.reference_request(request.get('origin',{}),request.get('destination',{})))
+            if not _same_driving_service(request, expected) or not _same_driving_service(segment.get('request'), expected):
+                raise ApiError(422, 'DEEP_ROAD_RECEIPT', '道路回执与当前地图服务不一致，未保存新方案。')
+            try:canonical=content_hash(road.provider_request(request.get('origin',{}),request.get('destination',{})))
             except (KeyError,TypeError,ValueError,RoadError):
                 raise ApiError(422,'DEEP_ROAD_RECEIPT','道路实际回执的坐标记录无效，未保存新方案。') from None
-            if (canonical!=key or not DrivingRoad.valid_reference(receipt, allow_expired=getattr(road, 'fresh_only', False))
+            if (canonical != key or not road.valid_reference(receipt, allow_expired=getattr(road, 'fresh_only', False))
                 or not started<=receipt['received_at']<=finished
                 or segment.get('time_status')!='CURRENT_TRAFFIC_REFERENCE'
                 or segment.get('provider_evidence_hash')!=receipt['evidence_hash']
@@ -158,13 +173,16 @@ def _verify_current_job_roads(result, road, control=None):
                 control()
             request = segment['request']
             if isinstance(road, DrivingRoad):
-                key = content_hash(DrivingRoad.reference_request(request['origin'], request['destination']))
-                measured = road.batch_receipt(key)
+                expected = road.provider_request(request['origin'], request['destination'])
+                measured = road.batch_receipt(content_hash(expected))
+                if (measured is None or not _same_driving_service(request, expected)
+                        or not _same_driving_service(measured.get('request'), expected)):
+                    raise ApiError(422, 'CURRENT_ROAD_REQUIRED', '本轮道路与当前地图服务不一致，未保存新方案。')
             else:
                 measured = road.local.get(content_hash(request))
             if (measured is None or measured.get('received_at', 0) < road.batch_started_at
                     or any(segment.get(k) != measured.get(k) for k in ('meters','seconds','received_at','polyline'))):
-                raise ApiError(422,'CURRENT_ROAD_REQUIRED','参与核算的道路不属于本轮高德回执，未保存新方案。')
+                raise ApiError(422,'CURRENT_ROAD_REQUIRED','参与核算的道路不属于本轮地图服务回执，未保存新方案。')
 
 
 class Lease(str):
@@ -415,9 +433,16 @@ class PlanningRunner:
                                  Account.active.is_(True), Account.deleted_at.is_(None))):
                     raise ApiError(409, 'ACCOUNT_DISABLED', '发起账号已停用，未启动计算。')
                 snapshot = db.get(InputSnapshot, job.snapshot_id); body = verified_body(snapshot)
+                # Each worker can live across many profile changes. Resolve once
+                # per attempt so an in-flight route never mixes provider keys.
+                job_settings = effective_settings(self.settings, db)
                 if execution:
-                    producer = identity(job, snapshot, payload, self.settings)
+                    producer = identity(job, snapshot, payload, job_settings)
                     recovery = check_contract(execution, producer)
+                elif payload.get('road_provider', 'AMAP') != job_settings.road_provider:
+                    raise ApiError(409, 'ROAD_POLICY_CHANGED', '地图服务已切换，请重新提交规划任务。')
+                if job_settings.road_calls_enabled and not job_settings.road_web_key:
+                    raise ApiError(422, 'LIVE_KEY_MISSING', '当前地图的 Web 服务 Key 尚未配置，请联系管理员。')
                 parent_result = incumbent_result = None
                 if job.kind == 'OPTIMIZE':
                     if not snapshot_input_is_current(db, snapshot, input_context(
@@ -457,10 +482,10 @@ class PlanningRunner:
                     # valid optimization incumbent. The lease/cancel gates
                     # remain authoritative before any final publication.
                     log.warning('planning_progress_error exception_type=%s',type(exc).__name__)
-            adapter = DrivingRoad if self.settings.planning_route_mode == 'DRIVING' else TruckRoad
+            adapter = DrivingRoad if job_settings.planning_route_mode == 'DRIVING' else TruckRoad
             wall_control()
-            road = SyntheticRoad(normalize(body)) if self.settings.planning_road_source == 'TEST_GRID' else adapter(
-                self.settings,cancelled=cancelled,fresh_only=True,
+            road = SyntheticRoad(normalize(body)) if job_settings.planning_road_source == 'TEST_GRID' else adapter(
+                job_settings,cancelled=cancelled,fresh_only=True,
                 production_planning=True,wall_deadline=wall_deadline,network_control=wall_control)
             road.adaptive_budget = self.settings.planning_adaptive_budget
             preparation_seconds=time.monotonic()-job_started
@@ -527,13 +552,15 @@ class PlanningRunner:
             if job.kind == 'OPTIMIZE':
                 if (isinstance(road, DrivingRoad) and road.fresh_only and road.calls
                         and not road.stats()['job_measured_directions']):
-                    raise ApiError(502,'CURRENT_AMAP_UNAVAILABLE','本轮高德未返回可用道路，未生成替代方案，请稍后重试。')
+                    code = 'CURRENT_AMAP_UNAVAILABLE' if job_settings.road_provider == 'AMAP' else 'CURRENT_ROAD_UNAVAILABLE'
+                    raise ApiError(502, code, '本轮地图服务未返回可用道路，未生成替代方案，请稍后重试。')
                 verify_deep_result(body,result,road,cancelled(),control=publication_deadline)
                 history.finish(result, wait_audit()['total_wait_elapsed_seconds'])
                 result_verified=True
                 progress({'stage':'SAVING','message':'校验完成，正在保存最低费用可行方案','best_fee':result['total_fee']})
             result.setdefault('algorithm',{}).update(
                 source_provenance=collect_source_provenance(),
+                road_provider=job_settings.road_provider,
                 requested_compute_budget_seconds=compute_budget,
                 job_wall_budget_seconds=wall_budget,
                 job_wall_deadline=wall_deadline,

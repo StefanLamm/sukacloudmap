@@ -50,7 +50,9 @@ class Settings(BaseSettings):
     uat_delivery_date: str | None = Field(default=None,pattern=r'^\d{4}-\d{2}-\d{2}$')
     runtime_label: str = Field(default='', max_length=100)
     map_tile_url: str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-    map_provider: Literal['AMAP', 'OPEN'] = 'AMAP'
+    map_provider: Literal['AMAP', 'OPEN', 'BAIDU', 'TENCENT'] = 'AMAP'
+    map_js_key: SecretStr | None = None
+    map_web_key: SecretStr | None = None
     map_geocoder_url: str = "https://photon.komoot.io/api/"
     map_auto_geocode_enabled: bool = True
 
@@ -86,6 +88,14 @@ class Settings(BaseSettings):
             if "*" in self.allowed_hosts:
                 raise ValueError("正式环境 ALLOWED_HOSTS 不能包含通配符")
         return self
+
+    @property
+    def road_provider(self) -> str:
+        return self.map_provider if self.map_provider in ('BAIDU', 'TENCENT') else 'AMAP'
+
+    @property
+    def road_web_key(self) -> SecretStr | None:
+        return self.amap_web_service_key if self.road_provider == 'AMAP' else self.map_web_key
 
     @property
     def road_calls_enabled(self) -> bool:

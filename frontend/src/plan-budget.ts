@@ -1,6 +1,7 @@
+import type {RoadProvider} from './plan-metrics';
 export type BudgetOption={budget_seconds:number;label:string};
 export type WallWaitPolicy={extra_compute_multiplier:number;extra_min_seconds:number;extra_max_seconds:number;includes_queue:boolean;includes_road_wait:boolean};
-export type Capabilities={live_calls_enabled:boolean;truck_key_configured:boolean;max_calls:number|null;qps?:number;road_source:string;route_mode?:string;wall_wait_policy?:WallWaitPolicy;planning_budget_options?:unknown};
+export type Capabilities={road_provider?:RoadProvider;live_calls_enabled:boolean;truck_key_configured:boolean;max_calls:number|null;qps?:number;road_source:string;route_mode?:string;wall_wait_policy?:WallWaitPolicy;planning_budget_options?:unknown};
 export const automaticBudgets: readonly BudgetOption[] = [
   {budget_seconds:1000,label:'基础规划'},
   {budget_seconds:2000,label:'进阶规划'},

@@ -20,6 +20,7 @@ def identity(job, snapshot, payload, settings):
     return dict(input_hash=snapshot.content_hash, input_fingerprint=snapshot.input_fingerprint,
                 request_hash=content_hash(payload), seed=payload['seed'], actor=job.created_by,
                 source=settings.planning_road_source, mode=settings.planning_route_mode,
+                road_provider=settings.road_provider,
                 live=settings.road_calls_enabled, rules=RULES, policy=POLICY,
                 algorithm=app_source_inventory()['app_source_hash'],
                 switches=content_hash([settings.planning_deep_experiments, settings.planning_adaptive_budget,
@@ -62,6 +63,10 @@ def check_contract(execution, current):
     for key in ('input_hash', 'input_fingerprint', 'request_hash', 'seed', 'actor'):
         if current[key] != expected.get(key):
             raise ApiError(409, 'INPUT_CHANGED', '任务或冻结输入已改变，请重新提交。')
+    # Legacy jobs always used AMap. Rotate keys within a provider freely,
+    # but never send a queued or recovered order to a different provider.
+    if current.get('road_provider', 'AMAP') != expected.get('road_provider', 'AMAP'):
+        raise ApiError(409, 'ROAD_POLICY_CHANGED', '地图服务已切换，请重新提交规划任务。')
     if any(current[k] != expected.get(k) for k in ('source', 'mode', 'live')):
         raise ApiError(409, 'ROAD_POLICY_CHANGED', '道路来源或实时调用权限已改变，请重新提交。')
     for key in ('rules', 'policy', 'algorithm', 'switches'):

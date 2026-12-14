@@ -6,13 +6,14 @@ import './styles.css';
 import {Modal, Spinner, ErrorMessage} from './ui';
 import {Pagination,PageSize,pageIndex} from './pagination';
 import {MasterDataPage, MasterKind} from './master-data';
-import {Warehouse, Store, Tags, Route} from 'lucide-react';
+import {Warehouse, Store, Tags, Route, KeyRound} from 'lucide-react';
 import {PlanningPage} from './planning';
 import './theme.css';
+import {MapProfiles} from './map-profiles';
 import {canLeaveEditor,DiscardConfirmation} from './unsaved';
 
-type Page = 'workspace' | 'accounts' | 'activity' | 'planning' | MasterKind;
-const pageNames: Record<Page, string> = {workspace:'共享工作区', planning:'物流线路规划', accounts:'账号管理', activity:'操作记录', warehouses:'仓库管理', stores:'门店管理', vehicles:'车辆管理', quotes:'报价方案'};
+type Page = 'workspace' | 'api-keys' | 'accounts' | 'activity' | 'planning' | MasterKind;
+const pageNames: Record<Page, string> = {workspace:'共享工作区', 'api-keys':'API接口', planning:'物流线路规划', accounts:'账号管理', activity:'操作记录', warehouses:'仓库管理', stores:'门店管理', vehicles:'车辆管理', quotes:'报价方案'};
 function pageFromPath(): Page {const value=location.pathname.slice(1);return Object.hasOwn(pageNames,value) ? value as Page : 'workspace';}
 const time = (value: string) => new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false}).format(new Date(value));
 const message = (error: unknown) => error instanceof Error ? error.message : '操作失败，请重试。';
@@ -124,24 +125,35 @@ export function Activity(){
   return <><div className="page-heading"><div><div className="section-kicker">WORKSPACE ACTIVITY</div><h1>操作记录</h1><p className="muted">查看团队的登录、账号及共享资料变更。</p></div><button className="button secondary" disabled={loading} onClick={()=>void load()}><RefreshCw size={16}/> 刷新记录</button></div><section className="panel"><div className="panel-toolbar"><div className="panel-title"><h2>操作记录</h2><span className="count">{total}</span></div><span className="muted small">北京时间</span></div><ErrorMessage text={error}/>{loading?<div className="table-empty"><Spinner/> 正在读取操作记录</div>:<div className="activity-list">{items.map(e=><div className="activity-item" key={e.id}><span className="activity-icon"><Clock3 size={16}/></span><div><b>{e.summary}</b><span>{e.actor}</span></div><time>{time(e.occurred_at)}</time></div>)}{!items.length&&<div className="table-empty">暂无操作记录</div>}</div>}<Pagination label="操作记录" page={page} total={total} pageSize={pageSize} disabled={loading} onPageChange={setPage} onPageSizeChange={size=>{setPageSize(size);setPage(0);}}/></section></>;
 }
 
-function App(){
+export function App(){
   const [runtime,setRuntime]=useState<{test_fixture:boolean;label:string;default_delivery_date?:string}|null>(null);
   useEffect(()=>{api<{test_fixture:boolean;label:string;default_delivery_date?:string}>('/runtime').then(r=>{setRuntime(r);document.title=r.label?'苏咔云图 · 测试版':'苏咔云图';}).catch(()=>{});},[]);
   const [account,setAccount]=useState<Account|null>(null);const [loading,setLoading]=useState(true);const [bootError,setBootError]=useState('');
   const [page,setPage]=useState<Page>(pageFromPath);const [toast,setToast]=useState('');
-  function signedOut(){setAccount(null);setCsrf('');history.replaceState({},'', '/login');setPage('workspace');}
+  function signedOut(){if(location.pathname==='/api-keys'){location.replace('/login');return;}setAccount(null);setCsrf('');history.replaceState({},'', '/login');setPage('workspace');}
   async function restore(){setLoading(true);setBootError('');try{const result=await api<{account:Account;csrf_token:string}>('/auth/me');setCsrf(result.csrf_token);setAccount(result.account);if(location.pathname==='/login')history.replaceState({},'','/');}catch(e){if(e instanceof ApiError&&e.status===401)signedOut();else setBootError(message(e));}finally{setLoading(false);}}
   useEffect(()=>{void restore();const expired=()=>signedOut();window.addEventListener('suka-session-expired',expired);return()=>window.removeEventListener('suka-session-expired',expired);},[]);
   useEffect(()=>{if(!toast)return;const timer=setTimeout(()=>setToast(''),4500);return()=>clearTimeout(timer);},[toast]);
   useEffect(()=>{const onPop=async()=>{if(!await canLeaveEditor()){history.pushState({},'',page==='workspace'?'/':'/'+page);return;}setPage(pageFromPath());};window.addEventListener('popstate',onPop);return()=>window.removeEventListener('popstate',onPop);},[page]);
-  async function navigate(next:Page){if(next!==page&&!await canLeaveEditor())return;setPage(next);history.pushState({},'',next==='workspace'?'/':'/'+next);}
+  async function navigate(next:Page){
+    if(next===page)return;
+    const url=next==='workspace'?'/':'/'+next;
+    // A third-party map SDK may already be loaded in this document. Enter
+    // the credentials screen in a fresh, self-only document. On exit its
+    // beforeunload guard protects edits and the new document gets the map CSP.
+    if(page==='api-keys'){location.assign(url);return;}
+    if(!await canLeaveEditor())return;
+    if(next==='api-keys'){location.assign(url);return;}
+    setPage(next);
+    history.pushState({},'',url);
+  }
   if(loading)return <div className="app-loading"><Brand/><Spinner/><p>正在打开工作区</p></div>;
   if(bootError)return <div className="app-loading"><Brand/><ErrorMessage text={bootError}/><button className="button secondary" onClick={()=>void restore()}>重新连接</button></div>;
   if(!account)return <>{runtime?.label&&<div className="runtime-banner">{runtime.label}</div>}<Login onLogin={a=>{setAccount(a);history.replaceState({},'','/');setPage('workspace');}}/></>;
-  const activePage:Page=!account.is_admin&&['accounts','activity'].includes(page)?'workspace':page;
-  return <div className="app-shell"><aside className="sidebar"><Brand/><div className="workspace-label"><span className="workspace-letter">苏</span><div><b>苏咔配送团队</b><span>内部共享空间</span></div><ChevronRight size={14}/></div><div className="nav-caption">工作空间</div><nav><button className={activePage==='workspace'?'active':''} onClick={()=>navigate('workspace')}><LayoutDashboard size={18}/>共享工作区{activePage==='workspace'&&<span/>}</button>{<button title="物流线路规划" className={activePage==='planning'?'active':''} onClick={()=>navigate('planning')}><Route size={18}/>物流线路规划{activePage==='planning'&&<span/>}</button>}{([['warehouses',Warehouse],['stores',Store],['vehicles',Truck],['quotes',Tags]] as const).map(([key,Icon])=><button key={key} title={pageNames[key]} className={activePage===key?'active':''} onClick={()=>navigate(key)}><Icon size={18}/>{pageNames[key]}{activePage===key&&<span/>}</button>)}{account.is_admin&&<><button className={activePage==='accounts'?'active':''} onClick={()=>navigate('accounts')}><Users size={18}/>账号管理{activePage==='accounts'&&<span/>}</button><button className={activePage==='activity'?'active':''} onClick={()=>navigate('activity')}><Clock3 size={18}/>操作记录{activePage==='activity'&&<span/>}</button></>}</nav><div className="sidebar-bottom"><div className="sidebar-help"><ShieldCheck size={18}/><div><b>内部工作平台</b><p>账号问题请联系管理员</p></div></div><div className="sidebar-version">SUKA CLOUDMAP<span>V0.20.0</span></div></div></aside>
+  const activePage:Page=!account.is_admin&&['accounts','activity','api-keys'].includes(page)?'workspace':page;
+  return <div className="app-shell"><aside className="sidebar"><Brand/><div className="workspace-label"><span className="workspace-letter">苏</span><div><b>苏咔配送团队</b><span>内部共享空间</span></div><ChevronRight size={14}/></div><div className="nav-caption">工作空间</div><nav><button className={activePage==='workspace'?'active':''} onClick={()=>navigate('workspace')}><LayoutDashboard size={18}/>共享工作区{activePage==='workspace'&&<span/>}</button>{<button title="物流线路规划" className={activePage==='planning'?'active':''} onClick={()=>navigate('planning')}><Route size={18}/>物流线路规划{activePage==='planning'&&<span/>}</button>}{([['warehouses',Warehouse],['stores',Store],['vehicles',Truck],['quotes',Tags]] as const).map(([key,Icon])=><button key={key} title={pageNames[key]} className={activePage===key?'active':''} onClick={()=>navigate(key)}><Icon size={18}/>{pageNames[key]}{activePage===key&&<span/>}</button>)}{account.is_admin&&<><button title="API接口" className={activePage==='api-keys'?'active':''} onClick={()=>navigate('api-keys')}><KeyRound size={18}/>API接口{activePage==='api-keys'&&<span/>}</button><button className={activePage==='accounts'?'active':''} onClick={()=>navigate('accounts')}><Users size={18}/>账号管理{activePage==='accounts'&&<span/>}</button><button className={activePage==='activity'?'active':''} onClick={()=>navigate('activity')}><Clock3 size={18}/>操作记录{activePage==='activity'&&<span/>}</button></>}</nav><div className="sidebar-bottom"><div className="sidebar-help"><ShieldCheck size={18}/><div><b>内部工作平台</b><p>账号问题请联系管理员</p></div></div><div className="sidebar-version">SUKA CLOUDMAP<span>V0.21.0</span></div></div></aside>
     <div className="app-main"><header className="topbar"><div className="breadcrumb">工作空间<ChevronRight size={13}/><b>{pageNames[activePage]}</b></div><div className="topbar-right">{!['warehouses','stores','vehicles','quotes'].includes(activePage)&&<span className="today">{new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'long',day:'numeric',weekday:'short'}).format(new Date())}</span>}<span className="topbar-divider"/><span className="user-chip"><span className="avatar small-avatar">{account.display_name.slice(-2)}</span><span>{account.display_name}<small>{account.is_admin?'管理员':'业务人员'}</small></span></span><button className="icon-button logout" title="退出登录" aria-label="退出登录" onClick={async()=>{if(!await canLeaveEditor())return;try{await api('/auth/logout','POST');signedOut();}catch(e){setToast(message(e));}}}><LogOut size={17}/></button></div></header>
-    {runtime?.label&&<div className="runtime-banner">{runtime.label}</div>}<main className="page-content">{activePage==='workspace'?<Workspace notify={setToast} isAdmin={account.is_admin}/>:activePage==='accounts'?<Accounts current={account} notify={setToast} onOwnInvalidated={signedOut}/>:activePage==='activity'?<Activity/>:activePage==='planning'?<PlanningPage notify={setToast} initialDay={runtime?.default_delivery_date}/>:<MasterDataPage key={activePage} kind={activePage} notify={setToast}/>}</main><footer className="app-footer"><span>苏咔云图</span><span>团队共用资料 · 北京时间</span></footer></div>{toast&&<div className="toast" role="status"><CheckCircle2 size={18}/>{toast}<button className="icon-button" aria-label="关闭提示" onClick={()=>setToast('')}><X size={14}/></button></div>}</div>;
+    {runtime?.label&&<div className="runtime-banner">{runtime.label}</div>}<main className="page-content">{activePage==='workspace'?<Workspace notify={setToast} isAdmin={account.is_admin}/>:activePage==='api-keys'?<MapProfiles notify={setToast}/>:activePage==='accounts'?<Accounts current={account} notify={setToast} onOwnInvalidated={signedOut}/>:activePage==='activity'?<Activity/>:activePage==='planning'?<PlanningPage notify={setToast} initialDay={runtime?.default_delivery_date}/>:<MasterDataPage key={activePage} kind={activePage} notify={setToast}/>}</main><footer className="app-footer"><span>苏咔云图</span><span>团队共用资料 · 北京时间</span></footer></div>{toast&&<div className="toast" role="status"><CheckCircle2 size={18}/>{toast}<button className="icon-button" aria-label="关闭提示" onClick={()=>setToast('')}><X size={14}/></button></div>}</div>;
 }
 
 const rootElement=document.getElementById('root');

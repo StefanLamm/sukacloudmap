@@ -43,13 +43,13 @@ def run(args):
     from app.planning_inputs import content_hash
     from app.routing_engine import check_result,normalize
     from app.security import hash_password
-    from scripts.backup_sqlite import backup
+    from scripts.disposable_database import disposable_copy
     from scripts.refresh_application_roads import backup_graph
     folder=Path(args.output).resolve();folder.mkdir(mode=0o700,parents=False)
     settings=Settings()
-    if args.live:assert settings.amap_web_service_key and settings.planning_route_mode=='DRIVING'
+    if args.live:assert settings.road_web_key and settings.planning_route_mode=='DRIVING'
     source=Path(args.source).resolve();assert source.is_file() and source!=folder/'application.db'
-    backup(source,folder/'application.db')
+    disposable_copy(source,folder/'application.db')
     backup_graph(Path(args.graph).resolve(),folder/'reference-graph.db')
     username='deepqa_'+secrets.token_hex(6);password=secrets.token_urlsafe(24)
     private_settings=Settings(_env_file=None,environment='test',database_url='sqlite:///'+str(folder/'application.db'))

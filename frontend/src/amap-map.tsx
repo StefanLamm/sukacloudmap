@@ -65,7 +65,7 @@ export function AMapLocationMap({config,points=[],lines=[],value,onChange,disabl
   async function search(){
     if(query.trim().length<2)return;
     const request=++generation.current;setSearching(true);setResults(null);setError('');
-    try{const response=await api<{items:Place[];notice?:string}>('/maps/search?q='+encodeURIComponent(query.trim()));if(request===generation.current){setResults(response.items);if(response.notice)setError(response.notice);}}
+    try{const response=await api<{items:Place[];notice?:string}>('/maps/search?q='+encodeURIComponent(query.trim())+'&provider=AMAP');if(request===generation.current){setResults(response.items);if(response.notice)setError(response.notice);}}
     catch(e){if(request===generation.current)setError(e instanceof Error?e.message:'高德位置搜索失败，请重试。');}
     finally{if(request===generation.current)setSearching(false);}
   }

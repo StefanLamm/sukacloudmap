@@ -43,10 +43,14 @@ export function progressFee(value?:string|null){
  if(typeof value!=='string'||!/^\d+(?:\.\d+)?$/.test(value))return null;
  const amount=Number(value);return Number.isFinite(amount)?amount.toFixed(2):null;
 }
+const roadNames={AMAP:'高德',BAIDU:'百度',TENCENT:'腾讯'};
+export type RoadProvider=keyof typeof roadNames;
+// Older saved versions predate provider selection and used AMap.
+export function roadName(provider:RoadProvider='AMAP'){return roadNames[provider];}
 export type FinalRoadValidation={mode?:string;fresh?:boolean;selected_segments?:number;fresh_segments?:number};
-export function deepValidationLabel(validation?:FinalRoadValidation){
+export function deepValidationLabel(validation?:FinalRoadValidation,provider?:RoadProvider){
  if(!validation)return '最终道路核验状态未记录';
- if(validation.fresh===true&&validation.mode==='FRESH_DRIVING_VALIDATED')return '已按本轮高德道路复核并重新报价';
+ if(validation.fresh===true&&validation.mode==='FRESH_DRIVING_VALIDATED')return '已按本轮'+roadName(provider)+'道路复核并重新报价';
  if(validation.mode==='OFFLINE_REFERENCE_VALIDATED')return '已用已有道路参考复核，未实时更新道路';
  if(validation.mode?.includes('FIXTURE')||validation.mode?.includes('TEST'))return '固定道路已复核，仅供隔离测试';
  if(validation.mode?.includes('COMMON'))return '全共配方案已复核，无专车道路调用';

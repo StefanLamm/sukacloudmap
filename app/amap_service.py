@@ -107,6 +107,9 @@ class AMapSearchService:
                     payload = response.json()
                 if not isinstance(payload, dict):
                     raise ValueError()
+                if str(payload.get('status')) == '1' and self.key in str(payload):
+                    # Never return a credential echoed as a suggested address.
+                    raise ValueError()
                 code = str(payload.get('infocode', ''))
                 if str(payload.get('status')) != '1' and code in QPS_CODES:
                     log_throttle(service, code, attempt)

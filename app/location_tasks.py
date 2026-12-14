@@ -160,9 +160,9 @@ class LocationRunner:
                     if not matches and response.get('notice'):
                         reason = (response['notice'] + ' 需手动关联')[:200]
             except ApiError as exc:
-                # Provider QPS exhaustion has already had three paced attempts.
-                # Do not spin forever or mark every other queued record failed.
-                retry = exc.status == 429 and exc.code != 'AMAP_QPS_LIMIT'
+                # Retry local pacing waits only. An upstream rate limit must
+                # not keep the first address at the head of the queue forever.
+                retry = exc.status == 429 and exc.code not in {'AMAP_QPS_LIMIT', 'MAP_SEARCH_RATE_LIMIT'}
                 unavailable = exc.status in {502, 503}
                 reason = (exc.message + ' 需手动关联')[:200] if unavailable or exc.status == 429 else '地址匹配未完成，需手动关联'
         if self.stop_event.is_set():
@@ -182,8 +182,11 @@ class LocationRunner:
             elif retry:
                 task.status, task.reason, task.lease_until = 'QUEUED', '', 0
             elif match:
+                provider = {'AMAP': '高德地图', 'BAIDU': '百度地图', 'TENCENT': '腾讯地图'}.get(
+                    match.get('provider'), 'Photon / OpenStreetMap')
                 save_entity(db, kind, {k: match[k] for k in ['longitude', 'latitude', 'crs']} |
-                            {'location_source': '地址自动关联 · ' + ('高德地图' if match.get('provider') == 'AMAP' else 'Photon / OpenStreetMap')}, task.created_by, entity, task.source_revision, automatic_location=True)
+                            {'location_source': '地址自动关联 · ' + provider}, task.created_by,
+                            entity, task.source_revision, automatic_location=True)
                 task.status, task.reason = 'LINKED', '已根据导入地址自动关联'
             else:
                 task.status, task.reason = 'MANUAL', reason

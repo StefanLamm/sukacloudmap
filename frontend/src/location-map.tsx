@@ -5,6 +5,9 @@ import {MapPin, Search} from 'lucide-react';
 import {api} from './api';
 import {ErrorMessage, Spinner} from './ui';
 import {AMapLocationMap} from './amap-map';
+import {onMapProviderApplied} from './map-provider-events';
+import {VendorLocationMap} from './vendor-map';
+import type {VendorConfig} from './vendor-sdk';
 import type {AMapConfig} from './amap-sdk';
 import {locationFields} from './location-value';
 import {MapViewport} from './map-viewport';
@@ -19,10 +22,17 @@ type Place=LocationValue&{name:string;address:string};
 type OpenMapConfig={provider?:'OPEN';tile_url:string;attribution:string;crs:string};
 export type LocationMapProps={points?:MapPoint[];lines?:MapLine[];value?:LocationValue;onChange?:(v:LocationValue)=>void;disabled?:boolean;label?:string};
 export function LocationMap(props:LocationMapProps){
-  const [config,setConfig]=useState<OpenMapConfig|AMapConfig|null>(null);const [error,setError]=useState('');
-  useEffect(()=>{let active=true;api<OpenMapConfig|AMapConfig>('/maps/config').then(value=>{if(active)setConfig(value);}).catch(e=>{if(active)setError(e instanceof Error?e.message:'地图配置读取失败。');});return()=>{active=false;};},[]);
+  const [config,setConfig]=useState<OpenMapConfig|AMapConfig|VendorConfig|null>(null);const [error,setError]=useState('');
+  useEffect(()=>{let active=true;api<OpenMapConfig|AMapConfig|VendorConfig>('/maps/config').then(value=>{if(active)setConfig(value);}).catch(e=>{if(active)setError(e instanceof Error?e.message:'地图配置读取失败。');});return()=>{active=false;};},[]);
+  const [changed,setChanged]=useState(false);
+  // Another tab may have a different CSP and SDK. Preserve unsaved edits.
+  useEffect(()=>onMapProviderApplied(()=>setChanged(true)),[]);
+  if(changed)return <section className="location-widget"><ErrorMessage text="地图配置已在其他页面切换。请保存当前编辑后刷新页面。"/></section>;
   if(!config)return <section className="location-widget"><ErrorMessage text={error}/>{!error&&<div className="map-loading"><Spinner/> 正在读取地图配置</div>}</section>;
-  return config.provider==='AMAP'?<AMapLocationMap {...props} config={config}/>:<OpenLocationMap {...props} config={config}/>;
+  if(config.provider==='AMAP')return <AMapLocationMap {...props} config={config}/>;
+  if(config.provider==='BAIDU'||config.provider==='TENCENT')return <VendorLocationMap {...props} config={config}/>;
+  if('tile_url' in config)return <OpenLocationMap {...props} config={config}/>;
+  return <ErrorMessage text="当前地图服务暂不支持，请刷新页面或联系管理员。"/>;
 }
 const fallbackCenter:L.LatLngTuple=[31.30,120.58];
 function wgsPoint(p:Pick<MapPoint,'longitude'|'latitude'|'crs'>):L.LatLngTuple|null{
@@ -72,7 +82,7 @@ function OpenLocationMap({config,points=[],lines=[],value,onChange,disabled=fals
     const focus=positions.map(p=>p.join(',')).join('|');
     if(focus!==lastFocus.current&&positions.length){lastFocus.current=focus;if(positions.length===1)instance.setView(positions[0],Math.max(instance.getZoom(),14),{animate:false});else instance.fitBounds(positions,{padding:[32,32],maxZoom:15,animate:false});}
   },[points,lines,value,config,disabled,onChange]);
-  async function search(){if(query.trim().length<2){setError('请输入至少2字的城市、地址或地点。');return;}const request=++generation.current;setSearching(true);setError('');setResults(null);try{const data=await api<{items:Place[]}>('/maps/search?q='+encodeURIComponent(query.trim()));if(request===generation.current)setResults(data.items);}catch(e){if(request===generation.current)setError(e instanceof Error?e.message:'搜索失败，请重试。');}finally{if(request===generation.current)setSearching(false);}}
+  async function search(){if(query.trim().length<2){setError('请输入至少2字的城市、地址或地点。');return;}const request=++generation.current;setSearching(true);setError('');setResults(null);try{const data=await api<{items:Place[]}>('/maps/search?q='+encodeURIComponent(query.trim())+'&provider=OPEN');if(request===generation.current)setResults(data.items);}catch(e){if(request===generation.current)setError(e instanceof Error?e.message:'搜索失败，请重试。');}finally{if(request===generation.current)setSearching(false);}}
   const associated=points.filter(p=>wgsPoint(p)!==null).length;
   return <section className="location-widget" aria-label={label}>
     {onChange&&<><label htmlFor={searchId}>文字搜索位置</label><div className="location-search"><input id={searchId} value={query} disabled={disabled||searching} maxLength={200} placeholder="输入城市、街道或地点" onChange={e=>{setQuery(e.target.value);setResults(null);}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();void search();}}}/><button type="button" className="button secondary" disabled={disabled||searching||query.trim().length<2} onClick={()=>void search()}>{searching?<Spinner/>:<Search size={15}/>} 搜索位置</button></div><p className="map-privacy">点击搜索时，将输入的地点文字发送至 Photon 开放地图搜索。</p>{results&&<div className="place-results" aria-live="polite">{results.length?results.map((place,i)=><button type="button" key={i} disabled={disabled} onClick={()=>{onChangeRef.current?.(locationFields(place));setResults(null);setQuery(place.name);}}><MapPin size={15}/><span><b>{place.name}</b><small>{place.address}</small></span><span>选用</span></button>):<p>未找到匹配地点，可补充城市名称，或直接在地图上选点。</p>}</div>}</>}

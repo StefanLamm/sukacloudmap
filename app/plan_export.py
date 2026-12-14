@@ -24,6 +24,10 @@ def export_xlsx(plan):
         row.get('fee') is not None for row in [*result['routes'], *result['common']])
     total_label = ('已核算小计（元，费用不完整）' if not complete else
                    '驾车参考费用（元）' if result['road_source'] == 'DRIVING' else '总费用（元）')
+    provider = result.get('algorithm', {}).get('road_provider')
+    provider_name = {'AMAP': '高德地图', 'BAIDU': '百度地图', 'TENCENT': '腾讯地图'}.get(provider, '未知')
+    if result['road_source'] in {'FIXTURE', 'COMMON_ONLY'}:
+        provider_name = '无外部算路'
     sheet('版本与汇总',['项目','值'],[
         ['配送日期',plan['delivery_date']],['方案版本',plan['version']],['方案ID',plan['id']],['状态',plan['status']],
         ['内容SHA256',plan['content_hash']],['输入SHA256',plan['input_hash']],['输入快照ID',plan['snapshot_id']],
@@ -31,6 +35,7 @@ def export_xlsx(plan):
         ['总任务数',result['check']['task_count']],['总件数',result['check']['total_pieces']],['专车费用（元）',result['check']['dedicated_fee']],
         ['共配费用（元）',result['check']['common_fee']],[total_label,result['total_fee']],['费用完整',str(complete)],['未分配任务',len(result['unassigned'])],
         ['计算引擎',result['engine_version']],['停止原因',result.get('algorithm',{}).get('stop_reason','')],
+        *([['算路服务', provider_name]] if provider else []),
         ['计价依据','所选版本的冻结报价。费用不完整时仅列已核算小计，不能用于比较整单费用。'],
         ['说明','DRIVING为普通驾车参考，未核验货车限行及计划发车时刻；FIXTURE为固定测试道路。草稿或校验失败的方案不能确认执行。金额为十进制文本，按所选版本冻结值导出。']])
     sheet('专车线路',['车辆ID','车牌','仓库ID','门店顺序','件数','米数','费用（元）','道路已核验'],[

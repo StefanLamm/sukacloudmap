@@ -2,7 +2,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -24,6 +24,16 @@ class SystemState(Base):
     revision: Mapped[int] = mapped_column(Integer, default=1)
     master_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     import_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+
+
+class MapProfileStore(Base):
+    """Single revision for the workspace's named choices and independently applied snapshot."""
+    __tablename__ = "map_profiles"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_map_profiles_singleton"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    profiles: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
+    active: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
 
 class Account(Base):

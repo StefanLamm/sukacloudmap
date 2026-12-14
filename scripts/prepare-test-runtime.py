@@ -21,6 +21,7 @@ from sqlalchemy.engine import make_url
 from app.config import Settings
 from app.source_provenance import app_source_inventory, write_build_manifest, collect_source_provenance
 from scripts.backup_sqlite import backup
+from scripts.disposable_database import clear_copied_map_profiles
 from scripts.runtime_isolation import runtime_roots, runtime_workspace
 from scripts.runtime_preflight import stage_committed
 
@@ -44,6 +45,7 @@ def clone_test_database(source, target):
         proof = backup(source, temporary)
         with sqlite3.connect(temporary) as db:
             db.execute('PRAGMA foreign_keys=ON')
+            clear_copied_map_profiles(db)
             db.execute('DELETE FROM login_sessions')
             db.execute('DELETE FROM login_throttles')
             db.execute("UPDATE planning_jobs SET status='CANCELLED', cancel_requested=1, "

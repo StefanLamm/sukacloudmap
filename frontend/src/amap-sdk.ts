@@ -10,6 +10,7 @@ export type AMapSDK={Map:new(container:HTMLElement,options:Record<string,unknown
   Pixel:new(x:number,y:number)=>unknown};
 declare global{interface Window{AMap?:AMapSDK;_AMapSecurityConfig?:{serviceHost:string};[callback:`__sukaAmapReady_${number}`]:(()=>void)|undefined;}}
 let loading:Promise<AMapSDK>|null=null;
+let documentKey:string|undefined;
 let readySDK:AMapSDK|null=null;
 let callbackSequence=0;
 const LOAD_TIMEOUT=45000;
@@ -42,6 +43,9 @@ function loadAttempt(key:string):Promise<AMapSDK>{
 }
 export function loadAMap(config:AMapConfig):Promise<AMapSDK>{
   if(!config.js_ready||!config.js_key)return Promise.reject(new Error('高德地图尚未配置完整，请联系管理员。'));
+  // AMap binds the browser key globally for the life of this document.
+  if(documentKey && documentKey!==config.js_key)return Promise.reject(new Error('高德地图配置已切换，请保存当前编辑后刷新页面。'));
+  documentKey=config.js_key;
   window._AMapSecurityConfig={serviceHost:window.location.origin+config.security_proxy};
   // The SDK can expose Map before its asynchronous initialization completes.
   if(loading)return loading;

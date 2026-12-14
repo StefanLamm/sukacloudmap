@@ -15,7 +15,7 @@ import time
 from app.api import ApiError
 from app.coordinates import provider_point
 from app.planning_content import content_hash
-from app.road_service import DrivingRoad, DRIVING_ENDPOINT, evidence, road_request
+from app.road_service import DrivingRoad, DRIVING, evidence, road_request
 from app.routing_engine import (RoadError, StopSearch, assemble, check_result,
                                 common_fee, evaluate_route, normalize)
 from app.route_metrics import evaluate_candidate
@@ -56,18 +56,22 @@ class CollectedDrivingRoad:
     call_limit = 0
     io_seconds = 0.
 
-    def __init__(self, receipts, started_at, *, allow_expired=False):
+    def __init__(self, receipts, started_at, *, allow_expired=False, provider='AMAP'):
+        self.provider = provider
         self.receipts = receipts
         self.started_at = started_at
         self.allow_expired = bool(allow_expired)
         self.hits = 0
 
     @staticmethod
-    def key(origin, destination):
-        return content_hash(DrivingRoad.reference_request(origin, destination))
+    def key(origin, destination, provider='AMAP'):
+        return content_hash(DrivingRoad.reference_request(origin, destination, provider=provider))
+
+    def direction_key(self, origin, destination):
+        return self.key(origin, destination, self.provider)
 
     def known_segment(self, origin, destination):
-        source = self.receipts.get(self.key(origin, destination))
+        source = self.receipts.get(self.direction_key(origin, destination))
         if source is None:
             return None
         if not DrivingRoad.valid_reference(source, allow_expired=self.allow_expired) or source['received_at'] < self.started_at:
@@ -75,11 +79,11 @@ class CollectedDrivingRoad:
         return {k: source[k] for k in ('meters', 'seconds', 'received_at')}
 
     def segment(self, vehicle, origin, destination, departure):
-        key = self.key(origin, destination)
+        key = self.direction_key(origin, destination)
         source = self.receipts.get(key)
         if source is None or self.known_segment(origin, destination) is None:
-            raise RoadError('ROAD_NOT_COLLECTED', '此连接路段尚未取得本轮高德道路回执')
-        request = road_request(vehicle, origin, destination, departure, 'DRIVING', strategy=32)
+            raise RoadError('ROAD_NOT_COLLECTED', '此连接路段尚未取得本轮地图道路回执')
+        request = road_request(vehicle, origin, destination, departure, 'DRIVING', strategy=32, provider=self.provider)
         if origin.get('crs') != 'GCJ02' or destination.get('crs') != 'GCJ02':
             request.update(coordinate_policy='EXPLICIT_REFERENCE_CONVERSION_TO_GCJ02',
                            provider_origin=provider_point(origin), provider_destination=provider_point(destination),
@@ -112,15 +116,14 @@ class CollectedDrivingRoad:
                 if control:
                     control()
                 destination = data['tasks'][task_id]
-                key = self.key(origin, destination)
+                key = self.direction_key(origin, destination)
                 actual = self.receipts.get(key)
                 receipt = {**segment['actual_source_receipt'], 'polyline': segment['polyline']}
                 request = receipt.get('request', {})
                 if (actual is None or receipt != actual or not DrivingRoad.valid_reference(receipt, allow_expired=self.allow_expired)
                         or not self.started_at <= receipt['received_at'] <= finished_at
-                        or request.get('source') != 'DRIVING' or request.get('endpoint') != DRIVING_ENDPOINT
-                        or request.get('strategy') != 32
-                        or self.key(request['origin'], request['destination']) != key
+                        or request.get('source') != 'DRIVING' or (request.get('endpoint'), request.get('strategy')) != DRIVING[self.provider]
+                        or self.direction_key(request['origin'], request['destination']) != key
                         or segment['provider_evidence_hash'] != receipt['evidence_hash']
                         or segment['meters'] != receipt['meters'] or segment['seconds'] != receipt['seconds']):
                     raise ApiError(422, 'DEEP_ROAD_RECEIPT', '选中道路与本轮真实回执不一致，未保存新方案。')
@@ -142,7 +145,8 @@ class DrivingCollector:
         self.started_at = (int(road.batch_started_at) if self.job_fresh_only else int(time.time()))
         self.receipts = {}
         self.failed_directions = {}
-        self.frozen = CollectedDrivingRoad(self.receipts, self.started_at, allow_expired=self.job_fresh_only)
+        self.frozen = CollectedDrivingRoad(self.receipts, self.started_at, allow_expired=self.job_fresh_only,
+                                           provider=getattr(road, 'provider', 'AMAP'))
         self.calls_before = road.stats().get('calls', 0)
         self.failures_before = road.stats().get('failures', 0)
         self.max_bridge_edges = None if getattr(road, 'production_planning', False) else max_bridge_edges
@@ -172,7 +176,7 @@ class DrivingCollector:
         self.control()
         if self.cancelled():
             raise StopSearch('CANCELLED')
-        key = self.frozen.key(origin, destination)
+        key = self.frozen.direction_key(origin, destination)
         if key not in self.receipts:
             if key in self.failed_directions:
                 code, message = self.failed_directions[key]
@@ -203,9 +207,8 @@ class DrivingCollector:
             if (not DrivingRoad.valid_reference(raw, allow_expired=self.job_fresh_only) or raw['received_at'] < self.started_at
                     or (not self.job_fresh_only and key not in self.road._freshened_keys)
                     or raw['request'].get('source') != 'DRIVING'
-                    or raw['request'].get('endpoint') != DRIVING_ENDPOINT
-                    or raw['request'].get('strategy') != 32
-                    or self.frozen.key(raw['request']['origin'], raw['request']['destination']) != key):
+                    or (raw['request'].get('endpoint'), raw['request'].get('strategy')) != DRIVING[self.frozen.provider]
+                    or self.frozen.direction_key(raw['request']['origin'], raw['request']['destination']) != key):
                 raise RoadError('DEEP_NOT_FRESH', '该道路未取得本轮实时回执')
             self.receipts[key] = deepcopy(raw)
             if reused is not None:
@@ -228,7 +231,7 @@ class _MeasuredSelectionRoad:
         self.metric = lru_cache(maxsize=32768)(collector.road.batch_metric)
 
     def known_segment(self, origin, destination):
-        key = self.collector.frozen.key(origin, destination)
+        key = self.collector.frozen.direction_key(origin, destination)
         return self.metric(key)
 
     def segment(self, vehicle, origin, destination, departure):
@@ -273,7 +276,7 @@ class _FreshMetricView:
         self.metrics = {}
 
     def known_segment(self, origin, destination):
-        key = self.frozen.key(origin, destination)
+        key = self.frozen.direction_key(origin, destination)
         if key not in self.metrics:
             metric = self.frozen.known_segment(origin, destination)
             if metric is None:

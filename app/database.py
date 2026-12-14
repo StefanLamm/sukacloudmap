@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from app.config import ROOT, Settings
 from app.models import SystemState
 
-SCHEMA_HEAD = "0009_plan_summaries"
+SCHEMA_HEAD = "0010_map_profiles"
 
 
 def make_engine(settings: Settings) -> Engine:

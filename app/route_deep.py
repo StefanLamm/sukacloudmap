@@ -110,7 +110,7 @@ def _validated_without_io(data, result, road):
                 if segment['source'] == 'DRIVING':
                     received = segment.get('received_at')
                     if getattr(road, 'fresh_only', False):
-                        key = content_hash(DrivingRoad.reference_request(origin, destination))
+                        key = content_hash(road.provider_request(origin, destination))
                         actual = road.batch_receipt(key)
                         if (actual is None or actual['received_at'] < road.batch_started_at
                                 or any(segment.get(k) != actual[k] for k in ('received_at','meters','seconds','polyline'))

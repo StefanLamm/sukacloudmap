@@ -33,7 +33,7 @@ from app.routing_engine import check_result,normalize,recalculate
 from app.security import hash_password
 from scripts.append_verified_application import (_tracked_file,_tracked_json,allocation,
     verify_origin_report,validate_guard_token)
-from scripts.backup_sqlite import backup
+from scripts.disposable_database import disposable_copy
 from scripts.benchmark_algorithms import independent_audit,private_json,read_only,graph_digest
 from scripts.prepare_corrected_application import (ApplicationFrozenRoad,ApplicationGuardError,
     application_run_output,main_guard,readonly_session,require,verify_source_ready,verified_application_result)
@@ -55,7 +55,7 @@ def private_settings(database,graph,folder,profile,multiplier,port):
         truck_live_calls_enabled=False,driving_live_calls_enabled=False,truck_job_max_calls=None,driving_job_max_calls=None,
         amap_web_service_key=PRIVATE_KEY_PLACEHOLDER,amap_js_key=None,amap_security_js_code=None,
         amap_rate_limit_path=folder/'private-rate-limit.db',amap_reference_graph_path=graph,
-        map_auto_geocode_enabled=False,map_provider='OPEN')
+        map_auto_geocode_enabled=False,map_provider='OPEN',map_js_key=None,map_web_key=None)
 
 
 def serve_private(payload,listener):
@@ -77,7 +77,8 @@ def server_payload(settings):
         and settings.amap_web_service_key.get_secret_value()==PRIVATE_KEY_PLACEHOLDER
         and not settings.truck_live_calls_enabled and not settings.driving_live_calls_enabled
         and settings.truck_job_max_calls is None and settings.driving_job_max_calls is None
-        and payload['amap_js_key'] is None and payload['amap_security_js_code'] is None,
+        and payload['amap_js_key'] is None and payload['amap_security_js_code'] is None
+        and payload['map_js_key'] is None and payload['map_web_key'] is None,
             'Private child must use only the public invalid placeholder and explicitly disabled live calls')
     # preflight requires a truthy key even for cached roads; this public invalid
     # value is never a credential and cannot be used with a live-enabled child.
@@ -174,7 +175,7 @@ def verify_worker(case_file,study_file,application_report_file,*,profile='HYBRID
     helper=ROOT/'scripts/prepare_corrected_application.py'
     _tracked_file(helper,stamps,hashes,case['verification_script_sha256'])
     for relative in ['scripts/verify_application_worker.py','scripts/append_verified_application.py',
-                     'scripts/refresh_application_roads.py','scripts/backup_sqlite.py']:
+                     'scripts/refresh_application_roads.py','scripts/backup_sqlite.py','scripts/disposable_database.py']:
         _tracked_file(ROOT/relative,stamps,hashes)
     for relative,sha in ready['source_hashes'].items():_tracked_file(ROOT/relative,stamps,hashes,sha)
     deadline=study.get('deadline_epoch')
@@ -200,7 +201,7 @@ def verify_worker(case_file,study_file,application_report_file,*,profile='HYBRID
     try:
         private_db=target/'application.db';private_graph=target/'reference-graph.db'
         require(private_db not in {source,source_graph} and private_graph not in {source,source_graph},'Private clone overlaps a source')
-        backup_report=backup(source,private_db);backup_graph(source_graph,private_graph)
+        backup_report=disposable_copy(source,private_db);backup_graph(source_graph,private_graph)
         with closing(read_only(private_graph)) as db:
             require(graph_digest(db)==case['private_graph_hash'],'Private graph clone differs from source')
         listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen(128)

@@ -18,6 +18,8 @@ from app.config import ROOT, Settings
 from app.database import SCHEMA_HEAD, make_engine, session_factory
 from app.master_api import router as master_router
 from app.map_api import router as map_router, proxy_router as map_proxy_router
+from app.map_profile_api import router as map_profile_router
+from app.map_profiles import effective_provider
 from app.map_service import MapSearchService
 from app.planning_api import router as planning_router
 from app.plan_api import router as plan_router
@@ -25,6 +27,35 @@ from app.plan_service import PlanningRunner
 from app.location_tasks import LocationRunner
 
 log = logging.getLogger("suka")
+
+
+def _map_csp(provider: str, map_tile_url: str) -> str:
+    """Only allow the selected SDK. Profile input never adds domains."""
+    if provider not in {'OPEN', 'AMAP', 'BAIDU', 'TENCENT'}:
+        return ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+                "base-uri 'self'; form-action 'self'")
+    if provider == 'OPEN':
+        url = urlsplit(map_tile_url)
+        return ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                f"img-src 'self' data: {url.scheme}://{url.netloc}; connect-src 'self'; "
+                "frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+    if provider == 'BAIDU':
+        scripts = 'https://api.map.baidu.com https://mapopen-pub-jsapi.bj.bcebos.com'
+        hosts = f'{scripts} https://*.map.baidu.com https://*.bdimg.com https://*.bdstatic.com'
+        styles = ' ' + scripts
+    elif provider == 'TENCENT':
+        scripts = 'https://map.qq.com https://mapapi.qq.com https://mapapi.map.qq.com https://mapapi.gtimg.com'
+        hosts = f'{scripts} https://*.map.qq.com https://*.map.gtimg.com'
+        styles = ' ' + hosts
+    else:
+        # AMap 2.0's WebGL renderer compiles its bundled modules with eval.
+        hosts = 'https://*.amap.com https://*.autonavi.com https://*.amap.cn'
+        scripts = f"'unsafe-eval' {hosts}"
+        styles = ''
+    return (f"default-src 'self'; script-src 'self' {scripts}; style-src 'self' 'unsafe-inline'{styles}; "
+            f"img-src 'self' data: blob: {hosts}; connect-src 'self' {hosts}; worker-src 'self' blob:; "
+            "frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -48,7 +79,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="苏咔云图", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings, app.state.engine, app.state.sessions = settings, engine, session_factory(engine)
-    app.state.map_search = MapSearchService(settings)
+    app.state.map_search = MapSearchService(settings, sessions=app.state.sessions)
     app.state.location_runner = LocationRunner(engine, app.state.sessions, app.state.map_search, enabled=settings.map_auto_geocode_enabled)
     app.state.planning_runner = PlanningRunner(engine, app.state.sessions, settings)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
@@ -81,16 +112,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        tile_url = urlsplit(settings.map_tile_url)
-        tile_origin = f"{tile_url.scheme}://{tile_url.netloc}"
-        if settings.map_provider == 'AMAP':
-            hosts = 'https://*.amap.com https://*.autonavi.com https://*.amap.cn'
-            # AMap 2.0's WebGL renderer compiles its bundled modules with eval.
-            # This exception applies only to the explicitly selected AMap SDK;
-            # CSRF, origin checks, HttpOnly cookies and fixed proxy paths remain.
-            response.headers['Content-Security-Policy'] = f"default-src 'self'; script-src 'self' 'unsafe-eval' {hosts}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: {hosts}; connect-src 'self' {hosts}; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-        else:
-            response.headers["Content-Security-Policy"] = f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: {tile_origin}; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        provider = getattr(request.state, 'map_provider', settings.map_provider)
+        response.headers['Content-Security-Policy'] = _map_csp(provider, settings.map_tile_url)
         if not request.url.path.startswith("/assets/"):
             response.headers["Cache-Control"] = "no-store"
         if settings.secure_cookie:
@@ -123,6 +146,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(router)
     app.include_router(map_router)
+    app.include_router(map_profile_router)
     app.include_router(map_proxy_router)
     app.include_router(planning_router)
     app.include_router(plan_router)
@@ -148,17 +172,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/{path:path}")
     def frontend(path: str, request: Request, db=Depends(database)):
-        if path not in {"", "login", "accounts", "warehouses", "stores", "vehicles", "quotes", "activity", "planning"}:
+        if path not in {"", "login", "accounts", "warehouses", "stores", "vehicles", "quotes", "activity", "planning", "api-keys"}:
             raise ApiError(404, "NOT_FOUND", "页面不存在。")
         identity = find_identity(request, db)
         if path != "login" and not identity:
             return RedirectResponse("/login", status_code=303)
-        if path in {"accounts", "activity"} and not identity.account.is_admin:
+        if path in {"accounts", "activity", "api-keys"} and not identity.account.is_admin:
             return RedirectResponse("/", status_code=303)
         if path == "login" and identity:
             return RedirectResponse("/", status_code=303)
         if not (dist / "index.html").is_file():
             raise ApiError(503, "FRONTEND_NOT_BUILT", "请先构建前端，或使用前端开发服务。")
+        # Read only the active provider for the HTML security policy. Do not
+        # require working credentials just to log in or restore the default.
+        request.state.map_provider = 'ADMIN' if path == 'api-keys' else effective_provider(settings, db)
         return FileResponse(dist / "index.html")
 
     return app

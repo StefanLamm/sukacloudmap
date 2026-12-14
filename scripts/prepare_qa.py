@@ -7,8 +7,8 @@ from app.models import Account
 from app.security import hash_password
 source=Path(json.loads((ROOT/'data/trial-current.json').read_text())['database'])
 folder=Path(tempfile.mkdtemp(prefix='suka-hardening-qa-'));path=folder/'qa.db'
-from scripts.backup_sqlite import backup
-backup(source,path)
+from scripts.disposable_database import disposable_copy
+disposable_copy(source,path)
 s=Settings(_env_file=None,environment='test',database_url='sqlite:///'+str(path),planning_road_source='TEST_GRID',truck_live_calls_enabled=False,amap_web_service_key=None,cookie_namespace='qa')
 e=make_engine(s)
 with session_factory(e)() as db:

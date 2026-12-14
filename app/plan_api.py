@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api import ApiError, Identity, authenticated, database, event
+from app.map_profiles import effective_settings
 from app.models import InputSnapshot, PlanningJob, PlanVersion, now
 from app.plan_export import export_xlsx
 from app.plan_service import append_version
@@ -57,6 +58,8 @@ class NewJob(Payload):
     note: str=Field(default='',max_length=240)
     optimize_routes: bool=False
     refresh_roads: bool=False
+    # Optional for existing clients. The server chooses the actual provider.
+    road_provider: Literal['AMAP','BAIDU','TENCENT'] | None=None
 
     @field_validator('call_limit', mode='before')
     @classmethod
@@ -99,10 +102,10 @@ def get_plan(db,plan_id):
 
 
 @router.get('/capabilities')
-def capabilities(request:Request,identity:Identity=Depends(authenticated)):
-    s=request.app.state.settings
-    return {'truck_key_configured':bool(s.amap_web_service_key),'live_calls_enabled':s.road_calls_enabled,
-            'road_source':s.planning_road_source,'route_mode':s.planning_route_mode,
+def capabilities(request:Request,identity:Identity=Depends(authenticated),db:Session=Depends(database)):
+    s=effective_settings(request.app.state.settings, db)
+    return {'truck_key_configured':bool(s.road_web_key),'live_calls_enabled':s.road_calls_enabled,
+            'road_source':s.planning_road_source,'route_mode':s.planning_route_mode,'road_provider':s.road_provider,
             'max_calls':None,'total_call_policy':'PRODUCTION_UNLIMITED',
             'max_budget_seconds':MAX_PLANNING_BUDGET_SECONDS,
             'default_budget_seconds':DEFAULT_PLANNING_BUDGET_SECONDS,
@@ -138,14 +141,17 @@ def create_job(payload:NewJob,request:Request,identity:Identity=Depends(authenti
     if active>=4: raise ApiError(409,'PLANNING_BUSY','已有4个待完成任务，请稍后重试。')
     if db.scalar(select(PlanningJob.id).where(PlanningJob.delivery_date==snapshot.delivery_date,PlanningJob.group_id==snapshot.group_id,PlanningJob.status.in_(['QUEUED','RUNNING']))):
         raise ApiError(409,'DAY_PLANNING_BUSY','此需求分组已有规划任务，请等待或取消后再开始。')
-    s=request.app.state.settings
+    s=effective_settings(request.app.state.settings, db)
+    if payload.road_provider is not None and payload.road_provider != s.road_provider:
+        raise ApiError(409, 'ROAD_POLICY_CHANGED', '地图服务已切换，请刷新页面后重新提交。')
     if payload.refresh_roads and (s.planning_route_mode!='DRIVING' or s.planning_road_source!='LIVE'):
         raise ApiError(422,'ROAD_REFRESH_UNSUPPORTED','当前道路模式不支持强制刷新，请取消刷新选项后按当前道路配置核算。')
     if payload.refresh_roads and not s.road_calls_enabled:
         raise ApiError(422,'LIVE_CALLS_DISABLED','当前入口未开放实时道路刷新，可取消刷新选项后使用已有实路参考。')
-    if s.road_calls_enabled and not s.amap_web_service_key:
-        raise ApiError(422,'LIVE_KEY_MISSING','高德Web服务Key尚未配置。')
+    if s.road_calls_enabled and not s.road_web_key:
+        raise ApiError(422,'LIVE_KEY_MISSING','当前地图的 Web 服务 Key 尚未配置，请联系管理员。')
     accepted = payload.model_dump()
+    accepted['road_provider'] = s.road_provider
     accepted['wall_budget_seconds'] = planning_wall_budget_seconds(payload.budget_seconds, payload.wall_budget_seconds)
     job=PlanningJob(delivery_date=snapshot.delivery_date,group_id=snapshot.group_id,snapshot_id=snapshot.id,kind=payload.kind,
                     request=encode(accepted),created_by=identity.account.id,created_by_name=identity.account.display_name)

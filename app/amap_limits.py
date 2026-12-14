@@ -7,11 +7,26 @@ and timestamps are stored; no addresses, credentials or monthly counters.
 import logging
 from contextlib import closing
 from pathlib import Path
+import re
 import sqlite3
 from time import monotonic, sleep, time as wall_time
 
 log = logging.getLogger('suka.amap')
 QPS_CODES = frozenset({'10014', '10015', '10019', '10020', '10021', '10029'})
+
+
+# HTTPX logs complete request URLs at INFO. Provider keys and the AMap
+# security code are query parameters, and can also appear in redirect traces.
+# Apply in every process that loads map clients, including spawned workers.
+_CREDENTIAL_QUERY = re.compile(r'[?&](?:key|ak|jscode)=', re.IGNORECASE)
+
+
+def _omit_credential_urls(record):
+    return not _CREDENTIAL_QUERY.search(record.getMessage())
+
+
+for _logger_name in ('httpx', 'httpcore.http11', 'httpcore.http2', 'uvicorn.access'):
+    logging.getLogger(_logger_name).addFilter(_omit_credential_urls)
 
 
 class RateLimitWaitError(Exception):

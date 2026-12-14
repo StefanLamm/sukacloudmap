@@ -100,7 +100,7 @@ it.each(unsupported.flatMap(cap=>['OPTIMIZE','MANUAL'].map(kind=>({...cap,kind})
  mock.api.mockImplementation(async(path:string,method='GET')=>path==='/planning/capabilities'?{road_source,route_mode,live_calls_enabled:live,truck_key_configured:true,max_calls:null,qps:3}:original(path,method));
  render(<PlanPanel day={day} demand={demand} notify={()=>{}}/>);
  await screen.findByRole('heading',{name:'方案 V1'});
- await waitFor(()=>expect(screen.getByLabelText('高德算路调用上限').textContent).toBe(live?'无限制':'外部算路关闭'));
+ await waitFor(()=>expect(screen.getByLabelText(road_source==='TEST_GRID'?'模拟算路调用上限':'高德算路调用上限').textContent).toBe(live?'无限制':'外部算路关闭'));
  expect(screen.queryByLabelText('规划道路参考方式')).toBeNull();
  expect(screen.queryByRole('option',{name:'核算时刷新所选道路'})).toBeNull();
  if(kind==='MANUAL'){

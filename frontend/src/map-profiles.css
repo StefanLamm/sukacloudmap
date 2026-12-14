@@ -1,0 +1,54 @@
+/* The extra admin destination must remain reachable on short screens. */
+.sidebar {overflow-y:auto}
+.map-profiles .workspace-banner {margin-bottom:22px}
+.map-current,.map-current>span,.map-profile-name,.map-profile-name small,.map-profile-label,.map-profile-actions,.map-profiles-note {display:flex;align-items:center}
+.map-current,.map-profile-name {gap:8px 12px;flex-wrap:wrap}
+.map-current h2 {font-size:17px}
+.map-current>span,.map-profile-name small {gap:4px;font-size:11px;white-space:nowrap;color:#8c461c;background:#fff9f3;padding:3px 8px;border-radius:5px}
+.map-current>span {background:#fff}
+.map-profiles .banner-icon,.map-profiles-note svg {flex-shrink:0}
+.map-profile-label>div,.map-profiles .workspace-banner>div,.map-profile-confirm {min-width:0;overflow-wrap:anywhere}
+.map-profiles-list {list-style:none;margin:0;padding:0;font-size:12px}
+.map-profiles-list li {display:grid;grid-template-columns:minmax(0,1.1fr) minmax(164px,1fr) auto;align-items:center;gap:20px;padding:19px 24px}
+.map-profiles-list li+li {border-top:1px solid #f5eae3}
+.map-profile-label {gap:14px}
+.map-profile-icon {display:grid;place-items:center;border-radius:9px;background:#fff3e7;color:#a55624;width:36px;height:36px;flex-shrink:0}
+.map-profile-name b {font-size:14px}
+.map-profile-label .muted {display:block;margin-top:3px;font-size:11px}
+.map-profile-keys {display:grid;gap:4px;font-size:11px;color:var(--muted)}
+.map-profile-keys b {display:inline-block;margin-left:6px;color:#7e421f;font-weight:500}
+.map-profile-actions {justify-content:flex-end;gap:17px;min-width:150px}
+.map-profile-actions .text-button {margin-left:0;font-size:12px}
+.map-profile-actions .danger-text {color:#a74841}
+.map-profiles .panel .button {min-height:34px;padding:6px 12px;font-size:12px;min-width:70px}
+.map-profiles-note {margin:18px 0 0;gap:8px;font-size:11px;color:var(--muted)}
+.map-profile-form fieldset {padding:0;margin:0;border:0;min-width:0}
+.map-profile-form label {margin:15px 0 6px;font-size:12px}
+.map-profile-form input,.map-profile-form select {font-size:13px;padding:9px 11px}
+.map-profile-form input::placeholder {color:#a6836a}
+.map-profile-form p {font-size:12px;line-height:1.7;margin-top:8px}
+.map-open-hint {background:#fff5ec;padding:6px 14px 14px;border-radius:8px;margin-top:16px}
+.map-provider-warning {color:#a74841}
+.map-profile-form .modal-actions {align-items:center;flex-wrap:wrap}
+.map-profile-form .modal-actions .button {padding:7px 12px}
+.map-profile-form .text-button {font-size:12px;margin-right:auto}
+@media(max-width:960px){
+  .map-profiles-list li {padding:16px;gap:14px}
+  .map-profile-label {gap:9px}
+}
+@media(max-width:680px){
+  .map-profiles .page-heading {flex-wrap:wrap;gap:12px;margin-bottom:18px}
+  .map-profiles .page-heading .button {margin-top:0}
+  .map-profiles .workspace-banner {padding:16px;margin-bottom:15px}
+  .map-profiles .panel-toolbar {min-height:58px;padding:12px 15px}
+  .map-profiles-list li {grid-template-columns:minmax(0,1fr);gap:12px}
+  .map-profile-keys {display:flex;flex-wrap:wrap;gap:4px 16px}
+  .map-profile-actions {min-width:0;border-top:1px dashed var(--border);padding-top:10px}
+  .map-profile-actions .text-button {padding:8px 4px}
+  .map-profile-actions .button {margin-left:auto}
+  .map-profiles-note {align-items:flex-start}
+}
+@media(max-width:380px){
+  .map-profile-form .modal-actions {gap:6px}
+  .map-profile-form .modal-actions .button {padding:6px 8px}
+}

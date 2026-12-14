@@ -26,8 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.disposable_database import clear_copied_map_profiles
+
 ORIGIN = 'http://127.0.0.1:8003'
-MUTABLE_COPY_TABLES = {'planning_jobs', 'location_tasks'}
+MUTABLE_COPY_TABLES = {'planning_jobs', 'location_tasks', 'map_profiles'}
 
 
 def sha(path):
@@ -101,7 +103,7 @@ def sqlite_path(settings):
 
 
 def protected_table_hashes(path):
-    """Hash every original table except explicitly cancelled background queues."""
+    """Hash all tables except cancelled queues and source-only map configuration."""
     result = {}
     with closing(sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
@@ -144,6 +146,7 @@ def cancel_copied_queues(path):
     with closing(sqlite3.connect(path)) as db:
         db.execute('PRAGMA foreign_keys=ON')
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        clear_copied_map_profiles(db)
         if 'planning_jobs' in tables:
             db.execute("UPDATE planning_jobs SET status='CANCELLED', cancel_requested=1, lease_until=NULL, "
                        "finished_at=?, error_code='QA_COPY', error_message='隔离验收副本未继续执行来源任务。' "
@@ -323,7 +326,8 @@ def prepare(workspace, source, name, experiments=None):
              'source_read_mode': 'SQLite mode=ro backup and hash only', 'protected_table_hashes': before,
              'source_before_equals_after': before == source_after, 'copy_protected_equals_source': before == after_copy,
              'preserved_sessions': 'Original login_sessions hashes preserved; independent test_delivery_qa cookie requires normal login, no session injection or reuse',
-             'copy_only_queue_changes': sorted(MUTABLE_COPY_TABLES), 'application_backup': database, 'graph_backup': graph,
+             'copy_only_queue_changes': sorted(MUTABLE_COPY_TABLES - {'map_profiles'}),
+             'copy_cleared_map_profiles': True, 'application_backup': database, 'graph_backup': graph,
              'application_copy_sha256_after_queue_cancel': sha(target / 'data/application.db'),
              'source_git_commit': manifest['source_git_commit'], 'source_build_manifest_sha256': sha(target / 'source-build-manifest.json'),
              'app_source_hash': manifest.get('app_source_hash'), 'app_commit': manifest.get('app_commit'),

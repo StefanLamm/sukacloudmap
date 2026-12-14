@@ -16,6 +16,7 @@ from app.master_deletions import delete_entities, selected_entities
 from app.location_tasks import enqueue_location
 from app.master_service import MODELS, catalog, compatibility, management_catalog, quote_json, save_entity
 from app.models import MasterImport, Quote, QuoteVersion, Vehicle, VehicleDay, Warehouse, WarehouseDay
+from app.map_profiles import effective_settings
 from app.regions import region_tree
 
 router = APIRouter(prefix="/api")
@@ -40,8 +41,9 @@ def get_management(identity: Identity = Depends(authenticated), db: Session = De
 
 
 @router.get('/master-data/regions')
-def administrative_regions(request:Request, identity:Identity=Depends(authenticated)):
-    return region_tree(request.app.state.settings,transport=getattr(request.app.state,'region_transport',None))
+def administrative_regions(request:Request, identity:Identity=Depends(authenticated), db:Session=Depends(database)):
+    settings = effective_settings(request.app.state.settings, db)
+    return region_tree(settings, transport=getattr(request.app.state, 'region_transport', None))
 
 
 @router.post('/master-data/stores/bulk-update')

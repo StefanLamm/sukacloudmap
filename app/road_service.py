@@ -18,14 +18,15 @@ import threading
 import httpx
 
 from app.config import ROOT
+from app.vendor_roads import DRIVING, TRUCK, measure
 from app.amap_limits import AMapRateLimiter, QPS_CODES, RateLimitWaitError, log_throttle
 from app.coordinates import provider_point
 from app.planning_content import content_hash
 from app.routing_engine import RoadError
 
 PROFILE = ['plate', 'size', 'cartype', 'plate_color', 'length_m', 'width_m', 'height_m', 'rated_load_t', 'full_gross_t', 'axles']
-ENDPOINT = 'https://tsapi.amap.com/v1/logistics/transport/route/direction/truck'
-DRIVING_ENDPOINT = 'https://restapi.amap.com/v5/direction/driving'
+ENDPOINT = TRUCK['AMAP'][0]
+DRIVING_ENDPOINT = DRIVING['AMAP'][0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,8 +55,14 @@ def load_fixture(fixture_id):
     return item
 
 
-def road_request(vehicle, origin, destination, departure, source, strategy=11):
-    return {'schema_version': 1, 'source': source, 'endpoint': ENDPOINT if source == 'LIVE' else DRIVING_ENDPOINT if source == 'DRIVING' else 'repository-fixture',
+def road_request(vehicle, origin, destination, departure, source, strategy=11, *, provider='AMAP'):
+    if source in ('LIVE', 'DRIVING'):
+        endpoint, policy = (TRUCK if source == 'LIVE' else DRIVING)[provider]
+        if provider != 'AMAP':
+            strategy = policy
+    else:
+        endpoint = 'repository-fixture'
+    return {'schema_version': 1, 'source': source, 'endpoint': endpoint,
             'vehicle_id': vehicle['id'], 'profile': {k: vehicle.get(k) for k in PROFILE},
             'from_id': origin['id'], 'to_id': destination['id'],
             'origin': {k: origin.get(k) for k in ['longitude','latitude','crs']},
@@ -98,7 +105,7 @@ def _coalesce(method):
         # hand another vehicle's or departure's already-bound result to a waiter.
         source = 'DRIVING' if isinstance(self, DrivingRoad) else 'LIVE'
         request = road_request(vehicle, origin, destination, departure, source,
-                               strategy=32 if source == 'DRIVING' else 11)
+                               strategy=32 if source == 'DRIVING' else 11, provider=self.provider)
         key = content_hash(request)
         with self._flight_lock:
             future = self._flights.get(key)
@@ -148,6 +155,10 @@ def _timed_io(method):
 
 
 class TruckRoad:
+    @property
+    def provider(self):
+        return getattr(getattr(self, 'settings', None), 'road_provider', 'AMAP')
+
     def __init__(self, settings, call_limit=None, cache_get=None, cache_put=None, transport=None, cancelled=lambda: False, limiter=None,
                  *, production_planning=False, wall_deadline=None, network_control=None, timer=None,
                  fresh_only=False):
@@ -247,7 +258,7 @@ class TruckRoad:
             self.check_network_control()
             if exc.code == 'CANCELLED':
                 raise RoadError('CANCELLED', '规划已取消') from None
-            raise RoadError('ROAD_QPS_WAIT', '高德算路请求正在排队，请稍后重试，当前方案已保留') from None
+            raise RoadError('ROAD_QPS_WAIT', '地图算路请求正在排队，请稍后重试，当前方案已保留') from None
 
     @_timed_io
     def _provider_get(self, service, endpoint, params):
@@ -295,12 +306,15 @@ class TruckRoad:
                 'wall_deadline': getattr(self, 'wall_deadline', None),
                 'network_stop_reason': getattr(self, 'network_stop_reason', None),
                 'network_wait_seconds': round(self.io_seconds,4),
-                'time_semantics': 'NOT_VERIFIED', 'endpoint': ENDPOINT}
+                'time_semantics': 'NOT_VERIFIED', 'endpoint': TRUCK[self.provider][0], 'road_provider': self.provider}
     def preflight(self,vehicle,origin):
-        if not self.settings.amap_web_service_key or not self.settings.amap_web_service_key.get_secret_value():
+        if not self.settings.road_web_key or not self.settings.road_web_key.get_secret_value():
             raise RoadError('TRUCK_KEY_MISSING','未配置真实货车服务，共配保留，专车待道路验证')
         if any(vehicle.get(k) is None for k in PROFILE):
             raise RoadError('TRUCK_PROFILE_MISSING','车辆货车通行参数不全')
+        if self.provider != 'AMAP':
+            DrivingRoad.validate_point(origin)
+            return
         if origin.get('crs') != 'GCJ02' or origin.get('longitude') is None or origin.get('latitude') is None:
             raise RoadError('COORDINATES_NOT_READY','仓库算路坐标尚未核验')
     @_coalesce
@@ -308,10 +322,17 @@ class TruckRoad:
         missing = [k for k in PROFILE if vehicle.get(k) is None]
         if missing: raise RoadError('TRUCK_PROFILE_MISSING', '车辆货车通行参数不全：' + '、'.join(missing))
         for point in [origin, destination]:
+            if self.provider != 'AMAP':
+                DrivingRoad.validate_point(point)
+                continue
             if point.get('crs') != 'GCJ02' or point.get('longitude') is None or point.get('latitude') is None:
                 raise RoadError('COORDINATES_NOT_READY', '货车服务要求已核实的GCJ02坐标，请先完成坐标转换核验')
-        if not self.settings.amap_web_service_key: raise RoadError('TRUCK_KEY_MISSING', '未配置真实货车服务，共配保留，专车待道路验证')
-        request = road_request(vehicle, origin, destination, departure, 'LIVE')
+        if not self.settings.road_web_key: raise RoadError('TRUCK_KEY_MISSING', '未配置真实货车服务，共配保留，专车待道路验证')
+        request = road_request(vehicle, origin, destination, departure, 'LIVE', provider=self.provider)
+        if self.provider != 'AMAP':
+            request.update(coordinate_policy='EXPLICIT_REFERENCE_CONVERSION_TO_GCJ02',
+                           provider_origin=provider_point(origin), provider_destination=provider_point(destination),
+                           coordinate_conversion='coordtransform-2.1.2-reference')
         key = content_hash(request)
         cached = self.local.get(key)
         if cached is None and not self.fresh_only:
@@ -322,6 +343,15 @@ class TruckRoad:
         if self.cancelled(): raise RoadError('CANCELLED', '规划已取消')
         if float(vehicle['length_m']) > 25 or any(float(vehicle[k]) > 25.5 for k in ['height_m','width_m']) or any(float(vehicle[k]) > 100 for k in ['rated_load_t','full_gross_t']) or vehicle['axles'] > 255:
             raise RoadError('TRUCK_PROVIDER_RANGE', '车辆参数超出当前货车服务支持范围')
+        if self.provider != 'AMAP':
+            meters, seconds, polyline = measure(self, origin, destination, vehicle)
+            item = evidence(request, meters, seconds, 'LIVE', False, polyline, 'NO_RESTRICTION_REPORTED',
+                            time_status='TIME_UNVERIFIED', received_at=int(time.time()),
+                            notice='实际货车路线参考，指定出发时间、轴重和完整限行条件待核验。')
+            self.local[key] = item
+            if not self.fresh_only:
+                self.cache_put(key, item)
+            return deepcopy(item)
         params = {'key': self.settings.amap_web_service_key.get_secret_value(),
                   'origin': f"{float(origin['longitude']):.6f},{float(origin['latitude']):.6f}",
                   'destination': f"{float(destination['longitude']):.6f},{float(destination['latitude']):.6f}",
@@ -403,7 +433,7 @@ class DrivingRoad(TruckRoad):
         self.local=OrderedDict();self._freshened_keys=set();self._fresh_bound_keys=set()
         self._batch_receipts = {}
         self._batch_receipt_indexing = None
-        if self.fresh_only:
+        if self.fresh_only or self.provider != 'AMAP':
             return
         path=getattr(self.settings,'amap_reference_graph_path',None)
         if self.settings.environment=='test':
@@ -428,7 +458,7 @@ class DrivingRoad(TruckRoad):
 
     def ranking_hint(self, origin, destination):
         """Historical distance for ordering only. Never enter the current matrix."""
-        if not getattr(self, 'fresh_only', False) or not getattr(self, 'production_planning', False):
+        if self.provider != 'AMAP' or not getattr(self, 'fresh_only', False) or not getattr(self, 'production_planning', False):
             return None
         if self.graph is None:
             settings = self.settings
@@ -440,7 +470,7 @@ class DrivingRoad(TruckRoad):
             from app.road_graph import ReferenceGraph
             self.graph = ReferenceGraph(settings.amap_reference_graph_path)
         try:
-            metric = self.graph.get_metrics(content_hash(self.reference_request(origin, destination)))
+            metric = self.graph.get_metrics(content_hash(self.provider_request(origin, destination)))
             if metric and metric['received_at'] <= int(time.time()):
                 return metric['meters']
         except (KeyError, TypeError, ValueError, RoadError):
@@ -453,7 +483,7 @@ class DrivingRoad(TruckRoad):
             coords=tuple(origin.get(k) for k in ('longitude','latitude','crs'))+tuple(destination.get(k) for k in ('longitude','latitude','crs'))
             key=self._metric_keys.get(coords)
             if key is None:
-                key=content_hash(self.reference_request(origin,destination));self._metric_keys[coords]=key
+                key=content_hash(self.provider_request(origin,destination));self._metric_keys[coords]=key
             local=self.metric_hints.get(key)
             if self.fresh_only:
                 return local
@@ -472,10 +502,14 @@ class DrivingRoad(TruckRoad):
         self.metric_hints[key]['heuristic_only']=True
         while len(self.metric_hints)>100000:self.metric_hints.pop(next(iter(self.metric_hints)))
 
+    def provider_request(self, origin, destination):
+        return self.reference_request(origin, destination, provider=self.provider)
+
     @staticmethod
-    def reference_request(origin,destination):
-        return {'schema_version':1,'source':'DRIVING_PROVIDER_REFERENCE','endpoint':DRIVING_ENDPOINT,
-                'origin':provider_point(origin),'destination':provider_point(destination),'strategy':32,
+    def reference_request(origin, destination, *, provider='AMAP'):
+        endpoint, strategy = DRIVING[provider]
+        return {'schema_version':1,'source':'DRIVING_PROVIDER_REFERENCE','endpoint':endpoint,
+                'origin':provider_point(origin),'destination':provider_point(destination),'strategy':strategy,
                 'time_semantics':'CURRENT_TRAFFIC_REFERENCE','vehicle_policy':'NO_VEHICLE_OR_FUTURE_TIME_SENT'}
 
     @staticmethod
@@ -510,8 +544,8 @@ class DrivingRoad(TruckRoad):
         raw=item['request']
         try:
             if raw.get('source')=='DRIVING_PROVIDER_REFERENCE':return raw==request
-            return (raw.get('source')=='DRIVING' and raw.get('endpoint')==DRIVING_ENDPOINT and raw.get('strategy')==32
-                    and self.reference_request(raw['origin'],raw['destination'])==request)
+            return (raw.get('source')=='DRIVING' and (raw.get('endpoint'), raw.get('strategy')) == DRIVING[self.provider]
+                    and self.provider_request(raw['origin'],raw['destination'])==request)
         except (KeyError,ValueError,TypeError):return False
 
     def seed_reference_cache(self, items):
@@ -523,9 +557,12 @@ class DrivingRoad(TruckRoad):
             try:
                 if not self.valid_reference(item,allow_expired=True):continue
                 raw=item['request']
-                if raw.get('source')=='DRIVING_PROVIDER_REFERENCE':request=raw
-                elif raw.get('source')=='DRIVING' and raw.get('endpoint')==DRIVING_ENDPOINT and raw.get('strategy')==32:
-                    request=self.reference_request(raw['origin'],raw['destination'])
+                if raw.get('source')=='DRIVING_PROVIDER_REFERENCE':
+                    if raw != self.provider_request(raw['origin'], raw['destination']):
+                        continue
+                    request = raw
+                elif raw.get('source')=='DRIVING' and (raw.get('endpoint'), raw.get('strategy')) == DRIVING[self.provider]:
+                    request=self.provider_request(raw['origin'],raw['destination'])
                     # Historical measurements only suggest candidate ordering.
                     # Expired samples never enter the usable provider cache.
                     if all(raw.get(k) for k in ('vehicle_id','from_id','to_id','departure_at')):
@@ -579,9 +616,8 @@ class DrivingRoad(TruckRoad):
             if not self.valid_reference(item, allow_expired=True):
                 return None
             request = item['request']
-            if (request.get('source') != 'DRIVING' or request.get('endpoint') != DRIVING_ENDPOINT
-                    or request.get('strategy') != 32
-                    or content_hash(self.reference_request(request['origin'], request['destination'])) != provider_key):
+            if (request.get('source') != 'DRIVING' or (request.get('endpoint'), request.get('strategy')) != DRIVING[self.provider]
+                    or content_hash(self.provider_request(request['origin'], request['destination'])) != provider_key):
                 return None
             metric = {k: item[k] for k in ('meters', 'seconds', 'received_at', 'evidence_hash')}
         if self.batch_started_at <= metric['received_at'] <= int(time.time()):
@@ -619,7 +655,7 @@ class DrivingRoad(TruckRoad):
         return result
 
     def stats(self):
-        return {**super().stats(), 'source': 'DRIVING', 'endpoint': DRIVING_ENDPOINT,
+        return {**super().stats(), 'source': 'DRIVING', 'endpoint': DRIVING[self.provider][0],
                 'time_semantics': 'CURRENT_TRAFFIC_REFERENCE',
                 'job_measured_directions': len(self._batch_receipts),
                 'provider_cache_hits':getattr(self,'provider_hits',0),'provider_seeded_edges':len(getattr(self,'references',{})),
@@ -628,8 +664,8 @@ class DrivingRoad(TruckRoad):
                 'reference_graph_edges':len(self.graph.metrics) if self.graph is not None else 0}
 
     def preflight(self, vehicle, origin):
-        if not self.settings.amap_web_service_key:
-            raise RoadError('DRIVING_KEY_MISSING', '未配置高德Web服务Key，无法生成驾车参考路线')
+        if not self.settings.road_web_key:
+            raise RoadError('DRIVING_KEY_MISSING', '未配置当前地图 Web 服务 Key，无法生成驾车参考路线')
         self.validate_point(origin)
 
     @staticmethod
@@ -642,14 +678,14 @@ class DrivingRoad(TruckRoad):
     @_coalesce
     def segment(self, vehicle, origin, destination, departure):
         self.preflight(vehicle, origin); self.validate_point(destination)
-        request = road_request(vehicle, origin, destination, departure, 'DRIVING', strategy=32)
+        request = road_request(vehicle, origin, destination, departure, 'DRIVING', strategy=32, provider=self.provider)
         provider_origin,provider_destination=provider_point(origin),provider_point(destination)
         if origin['crs']!='GCJ02' or destination['crs']!='GCJ02':
             request.update(coordinate_policy='EXPLICIT_REFERENCE_CONVERSION_TO_GCJ02',
                            provider_origin=provider_origin,provider_destination=provider_destination,
                            coordinate_conversion='coordtransform-2.1.2-reference')
         key = content_hash(request)
-        provider_request=self.reference_request(origin,destination);provider_key=content_hash(provider_request)
+        provider_request=self.provider_request(origin,destination);provider_key=content_hash(provider_request)
         if self.fresh_only and provider_key in self._batch_receipts:
             item = self.local.get(key)
             if item is None:
@@ -699,6 +735,27 @@ class DrivingRoad(TruckRoad):
             if self.force_refresh:self._fresh_bound_keys.add(key)
             self.remember_metrics(provider_key,provider);self.trim_geometry(self.local);self.trim_geometry(self.references)
             return deepcopy(item)
+        def save_measurement(meters, seconds, polyline):
+            item = evidence(request, math.ceil(meters), math.ceil(seconds), 'DRIVING', False, polyline,
+                            'TRUCK_NOT_VERIFIED', time_status='CURRENT_TRAFFIC_REFERENCE', received_at=int(time.time()),
+                            notice='普通驾车参考；未核验货车限高、限重、限行及计划发车时刻，需人工核对')
+            if self.fresh_only:
+                self._seal_batch_receipt(provider_key, provider_request, item)
+                self.remember_metrics(provider_key, item)
+                self.local[key] = item
+                self.trim_geometry(self.local)
+                return deepcopy(item)
+            self.local[key] = item; self.cache_put(key, item)
+            self._freshened_keys.add(provider_key)
+            self._fresh_bound_keys.add(key)
+            self.trim_geometry(self.local)
+            provider=self.reference_item(provider_request,item);self.references[provider_key]=provider;self.cache_put(provider_key,provider)
+            self.remember_metrics(provider_key,provider);self.trim_geometry(self.references)
+            if self.graph is not None:self.graph.put_reference(provider_key,provider)
+            return deepcopy(item)
+
+        if self.provider != 'AMAP':
+            return save_measurement(*measure(self, origin, destination))
         params = {'key': self.settings.amap_web_service_key.get_secret_value(),
                   'origin': f"{provider_origin['longitude']:.6f},{provider_origin['latitude']:.6f}",
                   'destination': f"{provider_destination['longitude']:.6f},{provider_destination['latitude']:.6f}",
@@ -739,23 +796,7 @@ class DrivingRoad(TruckRoad):
                         if not math.isfinite(lng+lat) or abs(lng)>180 or abs(lat)>90: raise ValueError()
                         if not polyline or polyline[-1] != [lng,lat]: polyline.append([lng,lat])
                 if len(polyline) < 2: raise ValueError()
-                item = evidence(request, math.ceil(meters), math.ceil(seconds), 'DRIVING', False, polyline,
-                                'TRUCK_NOT_VERIFIED', time_status='CURRENT_TRAFFIC_REFERENCE', received_at=int(time.time()),
-                                notice='普通驾车参考；未核验货车限高、限重、限行及计划发车时刻，需人工核对')
-                if self.fresh_only:
-                    self._seal_batch_receipt(provider_key, provider_request, item)
-                    self.remember_metrics(provider_key, item)
-                    self.local[key] = item
-                    self.trim_geometry(self.local)
-                    return deepcopy(item)
-                self.local[key] = item; self.cache_put(key, item)
-                self._freshened_keys.add(provider_key)
-                self._fresh_bound_keys.add(key)
-                self.trim_geometry(self.local)
-                provider=self.reference_item(provider_request,item);self.references[provider_key]=provider;self.cache_put(provider_key,provider)
-                self.remember_metrics(provider_key,provider);self.trim_geometry(self.references)
-                if self.graph is not None:self.graph.put_reference(provider_key,provider)
-                return deepcopy(item)
+                return save_measurement(meters, seconds, polyline)
             except (httpx.TimeoutException, httpx.NetworkError):
                 self.check_network_control()
                 if attempt == 0:

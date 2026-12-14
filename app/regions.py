@@ -83,7 +83,10 @@ def region_tree(settings, *, transport=None):
             AMapRateLimiter.from_settings(settings).acquire('district')
             with httpx.Client(timeout=20,transport=transport,follow_redirects=False) as client:
                 response=client.get('https://restapi.amap.com/v3/config/district',params={'key':key,'keywords':'中国','subdistrict':3,'extensions':'base'})
-            response.raise_for_status();payload=response.json()
+            response.raise_for_status()
+            payload=response.json()
+            if key in str(payload):
+                raise ValueError()
             if str(payload.get('status'))!='1':raise ValueError()
             items=canonical_items(normalize_tree(payload['districts'][0]['districts']))
             if len(items)<30 or sum(len(p['children']) for p in items)<300:raise ValueError()

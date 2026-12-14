@@ -50,10 +50,14 @@ def replay_metrics(body, trace):
     if not end or end['truncated'] or end['directions'] != len(measures):
         raise ValueError('归档未完成或已截断，不能复算')
 
+    provider = final.get('road_provider', 'AMAP')
+    if provider not in ('AMAP', 'BAIDU', 'TENCENT'):
+        raise ValueError('不支持的算路来源')
+
     class Road:
         @staticmethod
         def known_segment(origin, destination):
-            return measures.get(content_hash(DrivingRoad.reference_request(origin, destination)))
+            return measures.get(content_hash(DrivingRoad.reference_request(origin, destination, provider=provider)))
 
     used, covered = set(), set()
     total = Decimal(0)
